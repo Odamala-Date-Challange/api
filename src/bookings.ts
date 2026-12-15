@@ -22,7 +22,9 @@ function toBooking(row: BookingRow) {
     challengeTypeId: Number(row.challenge_type_id),
     packCount: Number(row.pack_count),
     name: row.name,
+    houseName: row.house_name,
     address: row.address,
+    mahall: row.mahall,
     phoneNo: row.phone_no ?? "",
     whatsappNo: row.whatsapp_no ?? "",
     paymentAmount: row.payment_amount === null ? undefined : Number(row.payment_amount),
@@ -38,7 +40,9 @@ function readBookingInput(body: unknown, requireDeliveryStatus: boolean) {
   const challengeTypeId = positiveInteger(data.challengeTypeId);
   const packCount = positiveInteger(data.packCount);
   const name = typeof data.name === "string" ? data.name.trim() : "";
+  const houseName = typeof data.houseName === "string" ? data.houseName.trim() : "";
   const address = typeof data.address === "string" ? data.address.trim() : "";
+  const mahall = typeof data.mahall === "string" ? data.mahall.trim() : "";
   const phoneNo = typeof data.phoneNo === "string" ? data.phoneNo.trim() : "";
   const whatsappNo = typeof data.whatsappNo === "string" ? data.whatsappNo.trim() : "";
   const paymentStatus = data.paymentStatus === null || data.paymentStatus === undefined || data.paymentStatus === ""
@@ -58,7 +62,7 @@ function readBookingInput(body: unknown, requireDeliveryStatus: boolean) {
   if (!studentId || !challengeTypeId || !packCount || packCount > 10) {
     return { error: "Valid student, challenge type, and pack count (1 to 10) are required." };
   }
-  if (name.length > 160 || address.length > 500 || phoneNo.length > 40 || whatsappNo.length > 40) {
+  if (name.length > 160 || houseName.length > 200 || address.length > 500 || mahall.length > 200 || phoneNo.length > 40 || whatsappNo.length > 40) {
     return { error: "Booking details exceed the allowed length." };
   }
   if (paymentStatus === false || deliveryStatus === false) {
@@ -81,7 +85,9 @@ function readBookingInput(body: unknown, requireDeliveryStatus: boolean) {
       challengeTypeId,
       packCount,
       name,
+      houseName,
       address,
+      mahall,
       phoneNo,
       whatsappNo,
       phoneNormalized,
@@ -118,7 +124,7 @@ router.get("/", async (req: Request, res: Response) => {
     await ensureBookingsTable();
     const sql = getSql();
     const rows = await sql`
-      SELECT id, student_id, challenge_type_id, pack_count, name, address,
+      SELECT id, student_id, challenge_type_id, pack_count, name, house_name, address, mahall,
         phone_no, whatsapp_no, payment_amount::float8 AS payment_amount,
         payment_status, delivery_status, created_at::text AS created_at
       FROM challenge_bookings
@@ -156,16 +162,16 @@ router.post("/", async (req: Request, res: Response) => {
     }
     const [row] = await sql`
       INSERT INTO challenge_bookings (
-        student_id, challenge_type_id, pack_count, name, address,
+        student_id, challenge_type_id, pack_count, name, house_name, address, mahall,
         phone_no, whatsapp_no, phone_normalized, payment_amount,
         payment_status, delivery_status
       ) VALUES (
         ${value.studentId}, ${value.challengeTypeId}, ${value.packCount},
-        ${value.name}, ${value.address}, ${value.phoneNo}, ${value.whatsappNo},
+        ${value.name}, ${value.houseName}, ${value.address}, ${value.mahall}, ${value.phoneNo}, ${value.whatsappNo},
         ${value.phoneNormalized}, ${value.paymentAmount}, ${value.paymentStatus},
         ${value.deliveryStatus}
       )
-      RETURNING id, student_id, challenge_type_id, pack_count, name, address,
+      RETURNING id, student_id, challenge_type_id, pack_count, name, house_name, address, mahall,
         phone_no, whatsapp_no, payment_amount::float8 AS payment_amount,
         payment_status, delivery_status, created_at::text AS created_at
     ` as BookingRow[];
@@ -206,12 +212,13 @@ router.put("/:id", async (req: Request, res: Response) => {
     const [row] = await sql`
       UPDATE challenge_bookings SET
         student_id = ${value.studentId}, challenge_type_id = ${value.challengeTypeId},
-        pack_count = ${value.packCount}, name = ${value.name}, address = ${value.address},
+        pack_count = ${value.packCount}, name = ${value.name}, house_name = ${value.houseName},
+        address = ${value.address}, mahall = ${value.mahall},
         phone_no = ${value.phoneNo}, whatsapp_no = ${value.whatsappNo},
         phone_normalized = ${value.phoneNormalized}, payment_amount = ${value.paymentAmount},
         payment_status = ${value.paymentStatus}, delivery_status = ${value.deliveryStatus}
       WHERE id = ${id} AND student_id = ${value.studentId}
-      RETURNING id, student_id, challenge_type_id, pack_count, name, address,
+      RETURNING id, student_id, challenge_type_id, pack_count, name, house_name, address, mahall,
         phone_no, whatsapp_no, payment_amount::float8 AS payment_amount,
         payment_status, delivery_status, created_at::text AS created_at
     ` as BookingRow[];

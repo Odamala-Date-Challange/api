@@ -13,7 +13,9 @@ export interface BookingRow {
   challenge_type_id: number;
   pack_count: number;
   name: string;
+  house_name: string;
   address: string;
+  mahall: string;
   phone_no: string | null;
   whatsapp_no: string | null;
   phone_normalized: string | null;
@@ -90,7 +92,9 @@ export async function ensureBookingsTable() {
       challenge_type_id INTEGER NOT NULL,
       pack_count INTEGER NOT NULL CHECK (pack_count BETWEEN 1 AND 10),
       name TEXT NOT NULL DEFAULT '',
+      house_name TEXT NOT NULL DEFAULT '',
       address TEXT NOT NULL DEFAULT '',
+      mahall TEXT NOT NULL DEFAULT '',
       phone_no TEXT,
       whatsapp_no TEXT,
       phone_normalized TEXT,
@@ -100,6 +104,8 @@ export async function ensureBookingsTable() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `;
+  await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS house_name TEXT NOT NULL DEFAULT ''`;
+  await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS mahall TEXT NOT NULL DEFAULT ''`;
   await sql`
     CREATE UNIQUE INDEX IF NOT EXISTS challenge_bookings_phone_normalized_key
     ON challenge_bookings (phone_normalized)
