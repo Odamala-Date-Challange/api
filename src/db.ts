@@ -1,0 +1,91 @@
+import { neon } from "@neondatabase/serverless";
+
+export interface Greeting {
+  id: number;
+  message: string;
+  author: string;
+  created_at: string;
+}
+
+export interface BookingRow {
+  id: number;
+  student_id: number;
+  challenge_type_id: number;
+  pack_count: number;
+  name: string;
+  address: string;
+  phone_no: string | null;
+  whatsapp_no: string | null;
+  phone_normalized: string | null;
+  payment_amount: number | null;
+  payment_status: "paid" | "partially_paid" | "pay_later" | null;
+  delivery_status: "pending" | "delivered";
+  created_at: string;
+}
+
+export function isDatabaseConfigured(): boolean {
+  const url = process.env.DATABASE_URL;
+  return Boolean(url && url.trim().length > 0 && !url.includes("your-neon-host"));
+}
+
+export function getSql() {
+  const url = process.env.DATABASE_URL;
+  if (!url) {
+    throw new Error("DATABASE_URL environment variable is not set.");
+  }
+  return neon(url);
+}
+
+/**
+ * Ensures the greetings table exists in Neon PostgreSQL and seeds
+ * an initial "Hello, World!" entry on first run.
+ */
+export async function ensureGreetingsTable() {
+  const sql = getSql();
+
+  await sql`
+    CREATE TABLE IF NOT EXISTS greetings (
+      id SERIAL PRIMARY KEY,
+      message TEXT NOT NULL,
+      author TEXT NOT NULL DEFAULT 'World',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+
+  const [{ count }] = (await sql`
+    SELECT COUNT(*)::int AS count FROM greetings
+  `) as [{ count: number }];
+
+  if (count === 0) {
+    await sql`
+      INSERT INTO greetings (message, author)
+      VALUES ('Hello, World!', 'NeonDB')
+    `;
+  }
+}
+
+export async function ensureBookingsTable() {
+  const sql = getSql();
+  await sql`
+    CREATE TABLE IF NOT EXISTS challenge_bookings (
+      id SERIAL PRIMARY KEY,
+      student_id INTEGER NOT NULL,
+      challenge_type_id INTEGER NOT NULL,
+      pack_count INTEGER NOT NULL CHECK (pack_count BETWEEN 1 AND 10),
+      name TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      phone_no TEXT,
+      whatsapp_no TEXT,
+      phone_normalized TEXT,
+      payment_amount NUMERIC(12, 2),
+      payment_status TEXT CHECK (payment_status IN ('paid', 'partially_paid', 'pay_later')),
+      delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_status IN ('pending', 'delivered')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+  await sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS challenge_bookings_phone_normalized_key
+    ON challenge_bookings (phone_normalized)
+    WHERE phone_normalized IS NOT NULL AND phone_normalized <> ''
+  `;
+}
