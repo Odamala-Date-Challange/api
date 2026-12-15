@@ -10,6 +10,7 @@ import {
 import bookingsRouter from "./bookings.js";
 import peopleRouter from "./people.js";
 import ownersRouter from "./owners.js";
+import whatsappRouter, { initWhatsappIfLinked } from "./whatsapp.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 4000);
@@ -46,6 +47,7 @@ app.use(express.json());
 app.use("/api/bookings", bookingsRouter);
 app.use("/api", peopleRouter);
 app.use("/api/owners", ownersRouter);
+app.use("/api/whatsapp", whatsappRouter);
 
 async function getBackendStatus() {
   const databaseConfigured = isDatabaseConfigured();
@@ -219,4 +221,5 @@ app.delete("/api/greetings/:id", async (req: Request, res: Response) => {
 
 app.listen(port, () => {
   console.log(`Backend listening on http://localhost:${port}`);
+  void initWhatsappIfLinked();
 });

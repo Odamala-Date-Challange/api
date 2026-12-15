@@ -143,3 +143,15 @@ export async function ensurePeopleTables() {
     )
   `;
 }
+
+export async function ensureWhatsappTables() {
+  const sql = getSql();
+  await sql`
+    CREATE TABLE IF NOT EXISTS whatsapp_templates (
+      id INTEGER PRIMARY KEY DEFAULT 1,
+      image_url TEXT NOT NULL DEFAULT '',
+      message TEXT NOT NULL DEFAULT '',
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+}

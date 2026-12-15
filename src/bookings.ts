@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { BookingRow, ensureBookingsTable, getSql, isDatabaseConfigured } from "./db.js";
+import { sendSavedWhatsappTemplate } from "./whatsapp.js";
 
 const router = Router();
 const paymentStatuses = new Set(["paid", "partially_paid", "pay_later"]);
@@ -175,6 +176,12 @@ router.post("/", async (req: Request, res: Response) => {
         phone_no, whatsapp_no, payment_amount::float8 AS payment_amount,
         payment_status, delivery_status, created_at::text AS created_at
     ` as BookingRow[];
+    const targetWhatsapp = value.whatsappNo || value.phoneNo;
+    if (targetWhatsapp) {
+      void sendSavedWhatsappTemplate(targetWhatsapp).catch((err) => {
+        console.warn("Could not send WhatsApp booking confirmation:", err);
+      });
+    }
     res.status(201).json({ booking: toBooking(row) });
   } catch (error) {
     databaseError(res, error, "Failed to create booking.");
