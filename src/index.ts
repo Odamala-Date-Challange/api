@@ -11,9 +11,35 @@ import bookingsRouter from "./bookings.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 4000);
-const frontendUrl = process.env.FRONTEND_URL ?? "http://localhost:3000";
+const allowedOrigins = (process.env.FRONTEND_URL ?? "http://localhost:3000")
+  .split(",")
+  .map((value) => {
+    const candidate = value.trim();
+    if (!candidate) return "";
 
-app.use(cors({ origin: frontendUrl }));
+    try {
+      // An origin never includes a path or trailing slash. Normalize deployment
+      // values such as https://example.vercel.app/ before comparing with Origin.
+      return new URL(candidate).origin;
+    } catch {
+      return candidate.replace(/\/+$/, "");
+    }
+  })
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Allow server-to-server and same-origin requests with no Origin header.
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+
+      callback(new Error("Origin is not allowed by CORS"));
+    },
+  }),
+);
 app.use(express.json());
 app.use("/api/bookings", bookingsRouter);
 
