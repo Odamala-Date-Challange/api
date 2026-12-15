@@ -8,6 +8,7 @@ import {
   isDatabaseConfigured,
 } from "./db.js";
 import bookingsRouter from "./bookings.js";
+import peopleRouter from "./people.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 4000);
@@ -42,6 +43,7 @@ app.use(
 );
 app.use(express.json());
 app.use("/api/bookings", bookingsRouter);
+app.use("/api", peopleRouter);
 
 async function getBackendStatus() {
   const databaseConfigured = isDatabaseConfigured();

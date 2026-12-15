@@ -23,6 +23,23 @@ export interface BookingRow {
   created_at: string;
 }
 
+export interface StudentRow {
+  id: number;
+  admission_no: string;
+  name: string;
+  phone_number: string;
+  student_class: string;
+  roles: string[];
+  created_at: string;
+}
+
+export interface ChallengeTypeRow {
+  id: number;
+  name: string;
+  serial_code: string;
+  created_at: string;
+}
+
 export function isDatabaseConfigured(): boolean {
   const url = process.env.DATABASE_URL;
   return Boolean(url && url.trim().length > 0 && !url.includes("your-neon-host"));
@@ -87,5 +104,28 @@ export async function ensureBookingsTable() {
     CREATE UNIQUE INDEX IF NOT EXISTS challenge_bookings_phone_normalized_key
     ON challenge_bookings (phone_normalized)
     WHERE phone_normalized IS NOT NULL AND phone_normalized <> ''
+  `;
+}
+
+export async function ensurePeopleTables() {
+  const sql = getSql();
+  await sql`
+    CREATE TABLE IF NOT EXISTS challenge_students (
+      id SERIAL PRIMARY KEY,
+      admission_no TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      phone_number TEXT NOT NULL,
+      student_class TEXT NOT NULL,
+      roles JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS challenge_types (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      serial_code TEXT NOT NULL UNIQUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
   `;
 }
