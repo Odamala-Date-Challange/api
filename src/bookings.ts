@@ -178,7 +178,10 @@ router.post("/", async (req: Request, res: Response) => {
     ` as BookingRow[];
     const targetWhatsapp = value.whatsappNo || value.phoneNo;
     if (targetWhatsapp) {
-      void sendSavedWhatsappTemplate(targetWhatsapp).catch((err) => {
+      // Keep the request alive until WhatsApp has had a chance to send. A
+      // fire-and-forget task can be stopped as soon as a serverless response
+      // is returned (for example, on Vercel).
+      await sendSavedWhatsappTemplate(targetWhatsapp).catch((err) => {
         console.warn("Could not send WhatsApp booking confirmation:", err);
       });
     }

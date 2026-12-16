@@ -371,8 +371,15 @@ async function sendMediaOrText(jid: string, imageUrl: string, message: string) {
     throw new Error("WhatsApp is not connected.");
   }
   if (imageUrl) {
+    const imgResponse = await fetch(imageUrl);
+    if (!imgResponse.ok) {
+      throw new Error(`Could not fetch image (${imgResponse.status}) from ${imageUrl}`);
+    }
+    const contentType = imgResponse.headers.get("content-type")?.split(";")[0]?.trim() || "image/jpeg";
+    const imageBuffer = Buffer.from(await imgResponse.arrayBuffer());
     await sock.sendMessage(jid, {
-      image: { url: imageUrl },
+      image: imageBuffer,
+      mimetype: contentType,
       caption: message,
     });
   } else {
@@ -380,11 +387,15 @@ async function sendMediaOrText(jid: string, imageUrl: string, message: string) {
   }
 }
 
-async function ensureConnectedForSend(): Promise<boolean> {
-  if (sock && state.status === "connected") return true;
+async function ensureConnectedForSend(forceReconnect = false): Promise<boolean> {
+  if (!forceReconnect && sock && state.status === "connected") return true;
   if (!(await hasSavedAuthCreds())) return false;
+  if (forceReconnect) {
+    teardownSocket();
+    state.status = "disconnected";
+  }
   await startWhatsappSocket();
-  await waitForCondition(() => state.status === "connected" || state.status === "disconnected", 10000);
+  await waitForCondition(() => state.status === "connected" || state.status === "disconnected" || Boolean(state.lastError), 12000);
   return Boolean(sock && state.status === "connected");
 }
 
@@ -582,49 +593,55 @@ router.put("/template", async (req: Request, res: Response) => {
 });
 
 router.post("/send", async (req: Request, res: Response) => {
-  if (!(await ensureConnectedForSend())) {
-    res.status(400).json({ error: "WhatsApp is not connected. Scan the QR code first." });
-    return;
-  }
-
-  const body = (req.body ?? {}) as {
-    phoneNo?: unknown;
-    imageUrl?: unknown;
-    message?: unknown;
-  };
-  const phoneNo = typeof body.phoneNo === "string" ? body.phoneNo.trim() : "";
-  const jid = toWhatsappJid(phoneNo);
-  if (!jid) {
-    res.status(400).json({ error: "Enter a valid phone number to send to." });
-    return;
-  }
-
-  let imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() : "";
-  let message = typeof body.message === "string" ? body.message.trim() : "";
-
-  if (!imageUrl && !message && isDatabaseConfigured()) {
-    await ensureWhatsappTables();
-    const sql = getSql();
-    const [row] = (await sql`
-      SELECT image_url, message
-      FROM whatsapp_templates
-      WHERE id = 1
-    `) as Array<{ image_url: string; message: string }>;
-    imageUrl = row?.image_url ?? "";
-    message = row?.message ?? "";
-  }
-
-  if (!imageUrl && !message) {
-    res.status(400).json({ error: "Save an image link or message before sending." });
-    return;
-  }
-  if (imageUrl && !isValidHttpUrl(imageUrl)) {
-    res.status(400).json({ error: "Image URL must start with http:// or https://." });
-    return;
-  }
-
   try {
-    await sendMediaOrText(jid, imageUrl, message);
+    if (!(await ensureConnectedForSend())) {
+      res.status(400).json({ error: state.lastError || "WhatsApp is not connected. Scan the QR code first." });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      phoneNo?: unknown;
+      imageUrl?: unknown;
+      message?: unknown;
+    };
+    const phoneNo = typeof body.phoneNo === "string" ? body.phoneNo.trim() : "";
+    const jid = toWhatsappJid(phoneNo);
+    if (!jid) {
+      res.status(400).json({ error: "Enter a valid phone number to send to." });
+      return;
+    }
+
+    let imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() : "";
+    let message = typeof body.message === "string" ? body.message.trim() : "";
+
+    if (!imageUrl && !message && isDatabaseConfigured()) {
+      await ensureWhatsappTables();
+      const sql = getSql();
+      const [row] = (await sql`
+        SELECT image_url, message
+        FROM whatsapp_templates
+        WHERE id = 1
+      `) as Array<{ image_url: string; message: string }>;
+      imageUrl = row?.image_url ?? "";
+      message = row?.message ?? "";
+    }
+
+    if (!imageUrl && !message) {
+      res.status(400).json({ error: "Save an image link or message before sending." });
+      return;
+    }
+    if (imageUrl && !isValidHttpUrl(imageUrl)) {
+      res.status(400).json({ error: "Image URL must start with http:// or https://." });
+      return;
+    }
+
+    try {
+      await sendMediaOrText(jid, imageUrl, message);
+    } catch (firstError) {
+      const reconnected = await ensureConnectedForSend(true);
+      if (!reconnected) throw firstError;
+      await sendMediaOrText(jid, imageUrl, message);
+    }
     res.json({ sent: true, jid });
   } catch (error) {
     res.status(500).json({
