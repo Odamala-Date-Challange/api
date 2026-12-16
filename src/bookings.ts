@@ -104,7 +104,7 @@ function databaseError(res: Response, error: unknown, fallback: string) {
     ? String((error as { code: unknown }).code)
     : "";
   if (code === "23505") {
-    res.status(409).json({ error: "This phone number is already registered." });
+    res.status(409).json({ error: "This phone number already has a booking. Each number can be registered only once across all quotas." });
     return;
   }
   const message = error instanceof Error ? error.message : fallback;
@@ -152,6 +152,13 @@ router.post("/", async (req: Request, res: Response) => {
     await ensureBookingsTable();
     const value = parsed.value;
     const sql = getSql();
+    const [duplicate] = await sql`
+      SELECT id FROM challenge_bookings WHERE phone_normalized = ${value.phoneNormalized} LIMIT 1
+    ` as Array<{ id: number }>;
+    if (duplicate) {
+      res.status(409).json({ error: "This phone number already has a booking. Each number can be registered only once across all quotas." });
+      return;
+    }
     const [quota] = await sql`
       SELECT COALESCE(SUM(pack_count), 0)::int AS booked
       FROM challenge_bookings
@@ -221,6 +228,15 @@ router.put("/:id", async (req: Request, res: Response) => {
     await ensureBookingsTable();
     const value = parsed.value;
     const sql = getSql();
+    const [duplicate] = await sql`
+      SELECT id FROM challenge_bookings
+      WHERE phone_normalized = ${value.phoneNormalized} AND id <> ${id}
+      LIMIT 1
+    ` as Array<{ id: number }>;
+    if (duplicate) {
+      res.status(409).json({ error: "This phone number already has a booking. Each number can be registered only once across all quotas." });
+      return;
+    }
     const [quota] = await sql`
       SELECT COALESCE(SUM(pack_count), 0)::int AS booked
       FROM challenge_bookings
