@@ -184,6 +184,17 @@ router.post("/", async (req: Request, res: Response) => {
       await sendSavedWhatsappTemplate(targetWhatsapp).catch((err) => {
         console.warn("Could not send WhatsApp booking confirmation:", err);
       });
+      if (value.paymentStatus === "paid") {
+        await sendSavedWhatsappTemplate(targetWhatsapp, "payment_receipt", {
+          name: row.name,
+          houseName: row.house_name,
+          address: row.address,
+          mahall: row.mahall,
+          orderCount: Number(row.pack_count),
+        }).catch((err) => {
+          console.warn("Could not send WhatsApp payment receipt:", err);
+        });
+      }
     }
     res.status(201).json({ booking: toBooking(row) });
   } catch (error) {
@@ -219,6 +230,14 @@ router.put("/:id", async (req: Request, res: Response) => {
       res.status(409).json({ error: "This booking would exceed the 10-pack quota." });
       return;
     }
+    const [existingBooking] = await sql`
+      SELECT payment_status FROM challenge_bookings
+      WHERE id = ${id} AND student_id = ${value.studentId}
+    ` as Array<{ payment_status: string | null }>;
+    if (!existingBooking) {
+      res.status(404).json({ error: "Booking not found." });
+      return;
+    }
     const [row] = await sql`
       UPDATE challenge_bookings SET
         student_id = ${value.studentId}, challenge_type_id = ${value.challengeTypeId},
@@ -235,6 +254,20 @@ router.put("/:id", async (req: Request, res: Response) => {
     if (!row) {
       res.status(404).json({ error: "Booking not found." });
       return;
+    }
+    if (value.paymentStatus === "paid" && existingBooking.payment_status !== "paid") {
+      const targetWhatsapp = value.whatsappNo || value.phoneNo;
+      if (targetWhatsapp) {
+        await sendSavedWhatsappTemplate(targetWhatsapp, "payment_receipt", {
+          name: row.name,
+          houseName: row.house_name,
+          address: row.address,
+          mahall: row.mahall,
+          orderCount: Number(row.pack_count),
+        }).catch((err) => {
+          console.warn("Could not send WhatsApp payment receipt:", err);
+        });
+      }
     }
     res.json({ booking: toBooking(row) });
   } catch (error) {

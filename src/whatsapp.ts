@@ -399,25 +399,57 @@ async function ensureConnectedForSend(forceReconnect = false): Promise<boolean> 
   return Boolean(sock && state.status === "connected");
 }
 
-export async function sendSavedWhatsappTemplate(rawPhone: string): Promise<void> {
+export type WhatsappTemplateEvent = "booking" | "payment_receipt";
+export interface WhatsappTemplateValues {
+  name?: string;
+  houseName?: string;
+  address?: string;
+  mahall?: string;
+  orderCount?: number;
+}
+
+export async function sendSavedWhatsappTemplate(
+  rawPhone: string,
+  event: WhatsappTemplateEvent = "booking",
+  values: WhatsappTemplateValues = {},
+): Promise<void> {
   if (!(await ensureConnectedForSend())) return;
   const jid = toWhatsappJid(rawPhone);
   if (!jid || !isDatabaseConfigured()) return;
 
   await ensureWhatsappTables();
   const sql = getSql();
-  const [row] = (await sql`
+  let [row] = (await sql`
     SELECT image_url, message
-    FROM whatsapp_templates
-    WHERE id = 1
+    FROM whatsapp_event_templates
+    WHERE event = ${event}
   `) as Array<{ image_url: string; message: string }>;
+  // Preserve the existing saved message as the booking confirmation when
+  // upgrading a database that has not saved event-specific templates yet.
+  if (!row && event === "booking") {
+    [row] = (await sql`
+      SELECT image_url, message FROM whatsapp_templates WHERE id = 1
+    `) as Array<{ image_url: string; message: string }>;
+  }
 
   const imageUrl = row?.image_url?.trim() ?? "";
   const message = row?.message?.trim() ?? "";
   if (!imageUrl && !message) return;
   if (imageUrl && !isValidHttpUrl(imageUrl)) return;
 
-  await sendMediaOrText(jid, imageUrl, message);
+  const replacements: Record<string, string> = {
+    name: values.name ?? "",
+    houseName: values.houseName ?? "",
+    address: values.address ?? "",
+    location: values.houseName || values.address || values.mahall || "",
+    orderCount: values.orderCount === undefined ? "" : String(values.orderCount),
+  };
+  const personalizedMessage = message.replace(/\{(name|houseName|address|location|orderCount)\}/g, (_token, key: string) => replacements[key] ?? "");
+  await sendMediaOrText(jid, imageUrl, personalizedMessage);
+}
+
+function isWhatsappTemplateEvent(value: string): value is WhatsappTemplateEvent {
+  return value === "booking" || value === "payment_receipt";
 }
 
 const router = Router();
@@ -539,6 +571,80 @@ router.get("/template", async (_req: Request, res: Response) => {
     res.status(500).json({
       error: error instanceof Error ? error.message : "Could not load WhatsApp template.",
     });
+  }
+});
+
+router.get("/templates/:event", async (req: Request, res: Response) => {
+  const eventParam = req.params.event;
+  const event = Array.isArray(eventParam) ? eventParam[0] ?? "" : eventParam;
+  if (!isWhatsappTemplateEvent(event)) {
+    res.status(400).json({ error: "Unknown WhatsApp message event." });
+    return;
+  }
+  if (!isDatabaseConfigured()) {
+    res.status(503).json({ error: "DATABASE_URL is not configured." });
+    return;
+  }
+  try {
+    await ensureWhatsappTables();
+    const sql = getSql();
+    const [row] = (await sql`
+      SELECT image_url, message, updated_at::text AS updated_at
+      FROM whatsapp_event_templates WHERE event = ${event}
+    `) as Array<{ image_url: string; message: string; updated_at: string }>;
+    if (!row && event === "booking") {
+      const [legacy] = (await sql`
+        SELECT image_url, message, updated_at::text AS updated_at
+        FROM whatsapp_templates WHERE id = 1
+      `) as Array<{ image_url: string; message: string; updated_at: string }>;
+      res.json({ template: { imageUrl: legacy?.image_url ?? "", message: legacy?.message ?? "", updatedAt: legacy?.updated_at ?? null } });
+      return;
+    }
+    res.json({ template: { imageUrl: row?.image_url ?? "", message: row?.message ?? "", updatedAt: row?.updated_at ?? null } });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Could not load WhatsApp template." });
+  }
+});
+
+router.put("/templates/:event", async (req: Request, res: Response) => {
+  const eventParam = req.params.event;
+  const event = Array.isArray(eventParam) ? eventParam[0] ?? "" : eventParam;
+  if (!isWhatsappTemplateEvent(event)) {
+    res.status(400).json({ error: "Unknown WhatsApp message event." });
+    return;
+  }
+  if (!isDatabaseConfigured()) {
+    res.status(503).json({ error: "DATABASE_URL is not configured." });
+    return;
+  }
+  const body = (req.body ?? {}) as { imageUrl?: unknown; message?: unknown };
+  const imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() : "";
+  const message = typeof body.message === "string" ? body.message.trim() : "";
+  if (imageUrl && !isValidHttpUrl(imageUrl)) {
+    res.status(400).json({ error: "Enter a valid http:// or https:// image URL." });
+    return;
+  }
+  if (!imageUrl && !message) {
+    res.status(400).json({ error: "Enter an image link or a message to save." });
+    return;
+  }
+  if (imageUrl.length > 1000 || message.length > 4000) {
+    res.status(400).json({ error: "Template image URL or message is too long." });
+    return;
+  }
+  try {
+    await ensureWhatsappTables();
+    const sql = getSql();
+    const [row] = (await sql`
+      INSERT INTO whatsapp_event_templates (event, image_url, message, updated_at)
+      VALUES (${event}, ${imageUrl}, ${message}, NOW())
+      ON CONFLICT (event) DO UPDATE SET
+        image_url = EXCLUDED.image_url, message = EXCLUDED.message, updated_at = NOW()
+      RETURNING image_url, message, updated_at::text AS updated_at
+    `) as Array<{ image_url: string; message: string; updated_at: string }>;
+    res.json({ template: { imageUrl: row.image_url, message: row.message, updatedAt: row.updated_at } });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Could not save WhatsApp template." });
   }
 });
 

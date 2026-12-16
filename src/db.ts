@@ -155,6 +155,14 @@ export async function ensureWhatsappTables() {
     )
   `;
   await sql`
+    CREATE TABLE IF NOT EXISTS whatsapp_event_templates (
+      event TEXT PRIMARY KEY CHECK (event IN ('booking', 'payment_receipt')),
+      image_url TEXT NOT NULL DEFAULT '',
+      message TEXT NOT NULL DEFAULT '',
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+  await sql`
     CREATE TABLE IF NOT EXISTS whatsapp_auth (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
