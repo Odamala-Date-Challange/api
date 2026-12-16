@@ -154,4 +154,22 @@ export async function ensureWhatsappTables() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS whatsapp_auth (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS whatsapp_session (
+      id INTEGER PRIMARY KEY DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'disconnected',
+      qr TEXT,
+      connected_at TIMESTAMPTZ,
+      phone_number TEXT,
+      push_name TEXT,
+      last_error TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
 }

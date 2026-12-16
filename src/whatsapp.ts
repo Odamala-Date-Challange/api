@@ -1,18 +1,25 @@
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { Router, Request, Response } from "express";
 import makeWASocket, {
   Browsers,
+  BufferJSON,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  initAuthCreds,
+  proto,
   useMultiFileAuthState,
+  type AuthenticationCreds,
+  type AuthenticationState,
+  type SignalDataTypeMap,
   type WASocket,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import { ensureWhatsappTables, getSql, isDatabaseConfigured } from "./db.js";
 
-const AUTH_DIR = path.join(process.cwd(), ".whatsapp-auth");
+const TMP_AUTH_DIR = path.join(os.tmpdir(), "challange-whatsapp-auth");
 const logger = pino({ level: "silent" });
 
 type ConnectionStatus = "disconnected" | "connecting" | "qr" | "connected";
@@ -39,6 +46,37 @@ let sock: WASocket | null = null;
 let startingPromise: Promise<void> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let explicitlyStopped = false;
+const statusWaiters = new Set<() => void>();
+
+function notifyStatusWaiters() {
+  for (const resolve of statusWaiters) {
+    resolve();
+  }
+  statusWaiters.clear();
+}
+
+function waitForCondition(predicate: () => boolean, timeoutMs: number): Promise<void> {
+  if (predicate()) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      if (predicate()) {
+        settled = true;
+        clearTimeout(timer);
+        statusWaiters.delete(done);
+        resolve();
+      }
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      statusWaiters.delete(done);
+      resolve();
+    }, timeoutMs);
+    statusWaiters.add(done);
+  });
+}
 
 function clearReconnectTimer() {
   if (reconnectTimer) {
@@ -53,8 +91,136 @@ function extractPhoneNumber(jid: string | undefined): string | null {
   return userPart || null;
 }
 
-async function clearAuthDirectory() {
-  await rm(AUTH_DIR, { recursive: true, force: true }).catch(() => {});
+async function persistSessionState() {
+  notifyStatusWaiters();
+  if (!isDatabaseConfigured()) return;
+  try {
+    await ensureWhatsappTables();
+    const sql = getSql();
+    await sql`
+      INSERT INTO whatsapp_session (
+        id, status, qr, connected_at, phone_number, push_name, last_error, updated_at
+      )
+      VALUES (
+        1, ${state.status}, ${state.qr}, ${state.connectedAt},
+        ${state.phoneNumber}, ${state.pushName}, ${state.lastError}, NOW()
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        status = EXCLUDED.status,
+        qr = EXCLUDED.qr,
+        connected_at = EXCLUDED.connected_at,
+        phone_number = EXCLUDED.phone_number,
+        push_name = EXCLUDED.push_name,
+        last_error = EXCLUDED.last_error,
+        updated_at = NOW()
+    `;
+  } catch {
+    // Ignore DB session persistence errors so socket lifecycle continues.
+  }
+}
+
+async function clearAuthStorage() {
+  await rm(TMP_AUTH_DIR, { recursive: true, force: true }).catch(() => {});
+  if (!isDatabaseConfigured()) return;
+  try {
+    await ensureWhatsappTables();
+    const sql = getSql();
+    await sql`DELETE FROM whatsapp_auth`;
+  } catch {
+    // Ignore DB clear errors.
+  }
+}
+
+async function hasSavedAuthCreds(): Promise<boolean> {
+  if (!isDatabaseConfigured()) {
+    return existsSync(path.join(TMP_AUTH_DIR, "creds.json"));
+  }
+  try {
+    await ensureWhatsappTables();
+    const sql = getSql();
+    const [row] = (await sql`
+      SELECT value FROM whatsapp_auth WHERE key = 'creds'
+    `) as Array<{ value: string }>;
+    if (!row?.value) return false;
+    const parsed = JSON.parse(row.value, BufferJSON.reviver) as Partial<AuthenticationCreds>;
+    return Boolean(parsed?.registered || parsed?.me?.id);
+  } catch {
+    return false;
+  }
+}
+
+async function usePostgresAuthState(): Promise<{
+  state: AuthenticationState;
+  saveCreds: () => Promise<void>;
+}> {
+  if (!isDatabaseConfigured()) {
+    return useMultiFileAuthState(TMP_AUTH_DIR);
+  }
+
+  await ensureWhatsappTables();
+  const sql = getSql();
+
+  const readData = async (key: string): Promise<unknown> => {
+    const [row] = (await sql`
+      SELECT value FROM whatsapp_auth WHERE key = ${key}
+    `) as Array<{ value: string }>;
+    if (!row?.value) return null;
+    return JSON.parse(row.value, BufferJSON.reviver);
+  };
+
+  const writeData = async (key: string, data: unknown): Promise<void> => {
+    const serialized = JSON.stringify(data, BufferJSON.replacer);
+    await sql`
+      INSERT INTO whatsapp_auth (key, value)
+      VALUES (${key}, ${serialized})
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    `;
+  };
+
+  const removeData = async (key: string): Promise<void> => {
+    await sql`DELETE FROM whatsapp_auth WHERE key = ${key}`;
+  };
+
+  const creds = ((await readData("creds")) as AuthenticationCreds | null) ?? initAuthCreds();
+
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async <T extends keyof SignalDataTypeMap>(type: T, ids: string[]) => {
+          const data: { [id: string]: SignalDataTypeMap[T] } = {};
+          await Promise.all(
+            ids.map(async (id) => {
+              let value = await readData(`${type}-${id}`);
+              if (type === "app-state-sync-key" && value) {
+                value = proto.Message.AppStateSyncKeyData.fromObject(
+                  value as Record<string, unknown>,
+                );
+              }
+              if (value !== null && value !== undefined) {
+                data[id] = value as SignalDataTypeMap[T];
+              }
+            }),
+          );
+          return data;
+        },
+        set: async (data) => {
+          const tasks: Promise<void>[] = [];
+          for (const category of Object.keys(data) as Array<keyof SignalDataTypeMap>) {
+            const categoryData = data[category];
+            if (!categoryData) continue;
+            for (const id of Object.keys(categoryData)) {
+              const value = categoryData[id];
+              const key = `${category}-${id}`;
+              tasks.push(value ? writeData(key, value) : removeData(key));
+            }
+          }
+          await Promise.all(tasks);
+        },
+      },
+    },
+    saveCreds: () => writeData("creds", creds),
+  };
 }
 
 function teardownSocket() {
@@ -81,8 +247,9 @@ async function startWhatsappSocket() {
     teardownSocket();
     state.status = "connecting";
     state.lastError = null;
+    await persistSessionState();
 
-    const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const { state: authState, saveCreds } = await usePostgresAuthState();
     let version: [number, number, number] | undefined;
     try {
       const latest = await fetchLatestBaileysVersion();
@@ -103,7 +270,9 @@ async function startWhatsappSocket() {
 
     sock = currentSock;
 
-    currentSock.ev.on("creds.update", saveCreds);
+    currentSock.ev.on("creds.update", () => {
+      void saveCreds();
+    });
 
     currentSock.ev.on("connection.update", async (update) => {
       if (sock !== currentSock) return;
@@ -114,6 +283,7 @@ async function startWhatsappSocket() {
         state.status = "qr";
         state.qr = qr;
         state.lastError = null;
+        await persistSessionState();
       }
 
       if (connection === "open") {
@@ -123,6 +293,7 @@ async function startWhatsappSocket() {
         state.phoneNumber = extractPhoneNumber(currentSock.user?.id);
         state.pushName = currentSock.user?.name ?? null;
         state.lastError = null;
+        await persistSessionState();
         return;
       }
 
@@ -142,17 +313,20 @@ async function startWhatsappSocket() {
           state.lastError = isLoggedOut && !explicitlyStopped
             ? "WhatsApp session was logged out from the phone."
             : null;
-          await clearAuthDirectory();
+          await clearAuthStorage();
+          await persistSessionState();
           return;
         }
 
         // Reconnect automatically on transient network errors or 515 stream restarts after QR scan.
         state.status = "connecting";
+        await persistSessionState();
         clearReconnectTimer();
         reconnectTimer = setTimeout(() => {
-          void startWhatsappSocket().catch((error) => {
+          void startWhatsappSocket().catch(async (error) => {
             state.status = "disconnected";
             state.lastError = error instanceof Error ? error.message : "Failed to reconnect WhatsApp.";
+            await persistSessionState();
           });
         }, 1500);
       }
@@ -165,12 +339,13 @@ async function startWhatsappSocket() {
 }
 
 export async function initWhatsappIfLinked() {
-  if (existsSync(path.join(AUTH_DIR, "creds.json"))) {
+  if (await hasSavedAuthCreds()) {
     try {
       await startWhatsappSocket();
     } catch (error) {
       state.status = "disconnected";
       state.lastError = error instanceof Error ? error.message : "Could not restore WhatsApp session.";
+      await persistSessionState();
     }
   }
 }
@@ -205,8 +380,16 @@ async function sendMediaOrText(jid: string, imageUrl: string, message: string) {
   }
 }
 
+async function ensureConnectedForSend(): Promise<boolean> {
+  if (sock && state.status === "connected") return true;
+  if (!(await hasSavedAuthCreds())) return false;
+  await startWhatsappSocket();
+  await waitForCondition(() => state.status === "connected" || state.status === "disconnected", 10000);
+  return Boolean(sock && state.status === "connected");
+}
+
 export async function sendSavedWhatsappTemplate(rawPhone: string): Promise<void> {
-  if (!sock || state.status !== "connected") return;
+  if (!(await ensureConnectedForSend())) return;
   const jid = toWhatsappJid(rawPhone);
   if (!jid || !isDatabaseConfigured()) return;
 
@@ -228,7 +411,38 @@ export async function sendSavedWhatsappTemplate(rawPhone: string): Promise<void>
 
 const router = Router();
 
-router.get("/status", (_req: Request, res: Response) => {
+router.get("/status", async (_req: Request, res: Response) => {
+  if (state.status === "disconnected" && isDatabaseConfigured()) {
+    try {
+      await ensureWhatsappTables();
+      const sql = getSql();
+      const [row] = (await sql`
+        SELECT status, qr, connected_at::text AS connected_at, phone_number, push_name, last_error
+        FROM whatsapp_session
+        WHERE id = 1
+      `) as Array<{
+        status: ConnectionStatus;
+        qr: string | null;
+        connected_at: string | null;
+        phone_number: string | null;
+        push_name: string | null;
+        last_error: string | null;
+      }>;
+      if (row) {
+        res.json({
+          status: row.status,
+          qr: row.qr,
+          connectedAt: row.connected_at,
+          phoneNumber: row.phone_number,
+          pushName: row.push_name,
+          lastError: row.last_error,
+        });
+        return;
+      }
+    } catch {
+      // Fall back to in-memory state.
+    }
+  }
   res.json({ ...state });
 });
 
@@ -237,17 +451,22 @@ router.post("/connect", async (req: Request, res: Response) => {
   try {
     if (forceRefresh && state.status !== "connected") {
       teardownSocket();
-      await clearAuthDirectory();
+      await clearAuthStorage();
       state.qr = null;
     }
 
     if (state.status !== "connected") {
       await startWhatsappSocket();
+      await waitForCondition(
+        () => Boolean(state.qr) || state.status === "connected" || Boolean(state.lastError),
+        8000,
+      );
     }
     res.json({ ...state });
   } catch (error) {
     state.status = "disconnected";
     state.lastError = error instanceof Error ? error.message : "Could not start WhatsApp QR session.";
+    await persistSessionState();
     res.status(500).json({ error: state.lastError, ...state });
   }
 });
@@ -271,13 +490,14 @@ router.post("/stop", async (_req: Request, res: Response) => {
     }
   }
 
-  await clearAuthDirectory();
+  await clearAuthStorage();
   state.status = "disconnected";
   state.qr = null;
   state.connectedAt = null;
   state.phoneNumber = null;
   state.pushName = null;
   state.lastError = null;
+  await persistSessionState();
 
   res.json({ ...state });
 });
@@ -362,7 +582,7 @@ router.put("/template", async (req: Request, res: Response) => {
 });
 
 router.post("/send", async (req: Request, res: Response) => {
-  if (!sock || state.status !== "connected") {
+  if (!(await ensureConnectedForSend())) {
     res.status(400).json({ error: "WhatsApp is not connected. Scan the QR code first." });
     return;
   }
@@ -404,14 +624,7 @@ router.post("/send", async (req: Request, res: Response) => {
   }
 
   try {
-    if (imageUrl) {
-      await sock.sendMessage(jid, {
-        image: { url: imageUrl },
-        caption: message,
-      });
-    } else {
-      await sock.sendMessage(jid, { text: message });
-    }
+    await sendMediaOrText(jid, imageUrl, message);
     res.json({ sent: true, jid });
   } catch (error) {
     res.status(500).json({
