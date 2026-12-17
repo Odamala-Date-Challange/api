@@ -6,11 +6,12 @@ import { authenticateOwner } from "./owners.js";
 const router = Router();
 const paymentStatuses = new Set(["paid", "partially_paid", "pay_later"]);
 const deliveryStatuses = new Set(["pending", "delivered"]);
+type CashbackSummary = { studentId: number; earnedAmount: number; paidAmount: number };
 
-async function cashbackSummary(studentId?: number) {
+async function cashbackSummary(studentId?: number): Promise<CashbackSummary[]> {
   const sql = getSql();
   if (studentId) {
-    const [row] = await sql`
+    return await sql`
       SELECT s.id AS "studentId",
         COALESCE(SUM(1 + CASE WHEN b.payment_status = 'paid' THEN 4 WHEN b.payment_status = 'partially_paid' THEN 3 ELSE 0 END
           + CASE WHEN b.delivery_status = 'delivered' THEN 5 ELSE 0 END) FILTER (WHERE t.id IS NOT NULL), 0)::int AS "earnedAmount",
@@ -21,8 +22,7 @@ async function cashbackSummary(studentId?: number) {
       LEFT JOIN challenge_cashback_payouts p ON p.student_id = s.id
       WHERE s.id = ${studentId}
       GROUP BY s.id, p.paid_amount
-    ` as Array<{ studentId: number; earnedAmount: number; paidAmount: number }>;
-    return row ?? null;
+    ` as CashbackSummary[];
   }
   return await sql`
     SELECT s.id AS "studentId",
@@ -34,7 +34,7 @@ async function cashbackSummary(studentId?: number) {
     LEFT JOIN challenge_types t ON t.id = b.challenge_type_id AND LOWER(t.name) LIKE 'mahall%'
     LEFT JOIN challenge_cashback_payouts p ON p.student_id = s.id
     GROUP BY s.id, p.paid_amount
-  ` as Array<{ studentId: number; earnedAmount: number; paidAmount: number }>;
+  ` as CashbackSummary[];
 }
 
 router.get("/cashback", authenticateOwner, async (_req: Request, res: Response) => {
@@ -53,7 +53,7 @@ router.get("/cashback/:studentId", async (req: Request, res: Response) => {
   try {
     await ensureBookingsTable();
     await ensurePeopleTables();
-    const account = await cashbackSummary(studentId);
+    const [account] = await cashbackSummary(studentId);
     if (!account) return void res.status(404).json({ error: "Cashback account not found." });
     res.json({ account });
   } catch (error) { databaseError(res, error, "Could not load cashback account."); }
@@ -69,7 +69,7 @@ router.put("/cashback/:studentId", authenticateOwner, async (req: Request, res: 
   try {
     await ensureBookingsTable();
     await ensurePeopleTables();
-    const account = await cashbackSummary(studentId);
+    const [account] = await cashbackSummary(studentId);
     if (!account) return void res.status(404).json({ error: "Cashback account not found." });
     if (paidAmount > Number(account.earnedAmount)) return void res.status(400).json({ error: "Cashback paid cannot exceed the amount earned." });
     const [updated] = await getSql()`
