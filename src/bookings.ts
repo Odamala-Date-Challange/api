@@ -1,10 +1,86 @@
 import { Router, type Request, type Response } from "express";
-import { BookingRow, ensureBookingsTable, getSql, isDatabaseConfigured } from "./db.js";
+import { BookingRow, ensureBookingsTable, ensurePeopleTables, getSql, isDatabaseConfigured } from "./db.js";
 import { sendSavedWhatsappTemplate } from "./whatsapp.js";
+import { authenticateOwner } from "./owners.js";
 
 const router = Router();
 const paymentStatuses = new Set(["paid", "partially_paid", "pay_later"]);
 const deliveryStatuses = new Set(["pending", "delivered"]);
+
+async function cashbackSummary(studentId?: number) {
+  const sql = getSql();
+  if (studentId) {
+    const [row] = await sql`
+      SELECT s.id AS "studentId",
+        COALESCE(SUM(1 + CASE WHEN b.payment_status = 'paid' THEN 4 WHEN b.payment_status = 'partially_paid' THEN 3 ELSE 0 END
+          + CASE WHEN b.delivery_status = 'delivered' THEN 5 ELSE 0 END) FILTER (WHERE t.id IS NOT NULL), 0)::int AS "earnedAmount",
+        COALESCE(p.paid_amount, 0)::float8 AS "paidAmount"
+      FROM challenge_students s
+      LEFT JOIN challenge_bookings b ON b.student_id = s.id
+      LEFT JOIN challenge_types t ON t.id = b.challenge_type_id AND LOWER(t.name) LIKE 'mahall%'
+      LEFT JOIN challenge_cashback_payouts p ON p.student_id = s.id
+      WHERE s.id = ${studentId}
+      GROUP BY s.id, p.paid_amount
+    ` as Array<{ studentId: number; earnedAmount: number; paidAmount: number }>;
+    return row ?? null;
+  }
+  return await sql`
+    SELECT s.id AS "studentId",
+      COALESCE(SUM(1 + CASE WHEN b.payment_status = 'paid' THEN 4 WHEN b.payment_status = 'partially_paid' THEN 3 ELSE 0 END
+        + CASE WHEN b.delivery_status = 'delivered' THEN 5 ELSE 0 END) FILTER (WHERE t.id IS NOT NULL), 0)::int AS "earnedAmount",
+      COALESCE(p.paid_amount, 0)::float8 AS "paidAmount"
+    FROM challenge_students s
+    LEFT JOIN challenge_bookings b ON b.student_id = s.id
+    LEFT JOIN challenge_types t ON t.id = b.challenge_type_id AND LOWER(t.name) LIKE 'mahall%'
+    LEFT JOIN challenge_cashback_payouts p ON p.student_id = s.id
+    GROUP BY s.id, p.paid_amount
+  ` as Array<{ studentId: number; earnedAmount: number; paidAmount: number }>;
+}
+
+router.get("/cashback", authenticateOwner, async (_req: Request, res: Response) => {
+  if (!isDatabaseConfigured()) return void res.status(503).json({ error: "DATABASE_URL is not configured on the backend." });
+  try {
+    await ensureBookingsTable();
+    await ensurePeopleTables();
+    res.json({ accounts: await cashbackSummary() });
+  } catch (error) { databaseError(res, error, "Could not load cashback accounts."); }
+});
+
+router.get("/cashback/:studentId", async (req: Request, res: Response) => {
+  const studentId = positiveInteger(req.params.studentId);
+  if (!studentId) return void res.status(400).json({ error: "A valid student id is required." });
+  if (!isDatabaseConfigured()) return void res.status(503).json({ error: "DATABASE_URL is not configured on the backend." });
+  try {
+    await ensureBookingsTable();
+    await ensurePeopleTables();
+    const account = await cashbackSummary(studentId);
+    if (!account) return void res.status(404).json({ error: "Cashback account not found." });
+    res.json({ account });
+  } catch (error) { databaseError(res, error, "Could not load cashback account."); }
+});
+
+router.put("/cashback/:studentId", authenticateOwner, async (req: Request, res: Response) => {
+  const studentId = positiveInteger(req.params.studentId);
+  const paidAmount = Number(req.body?.paidAmount);
+  if (!studentId || !Number.isFinite(paidAmount) || paidAmount < 0 || Math.abs(paidAmount * 100 - Math.round(paidAmount * 100)) > 1e-7) {
+    return void res.status(400).json({ error: "Enter a valid cashback amount paid." });
+  }
+  if (!isDatabaseConfigured()) return void res.status(503).json({ error: "DATABASE_URL is not configured on the backend." });
+  try {
+    await ensureBookingsTable();
+    await ensurePeopleTables();
+    const account = await cashbackSummary(studentId);
+    if (!account) return void res.status(404).json({ error: "Cashback account not found." });
+    if (paidAmount > Number(account.earnedAmount)) return void res.status(400).json({ error: "Cashback paid cannot exceed the amount earned." });
+    const [updated] = await getSql()`
+      INSERT INTO challenge_cashback_payouts (student_id, paid_amount, updated_at)
+      VALUES (${studentId}, ${paidAmount}, NOW())
+      ON CONFLICT (student_id) DO UPDATE SET paid_amount = EXCLUDED.paid_amount, updated_at = NOW()
+      RETURNING paid_amount::float8 AS "paidAmount"
+    ` as Array<{ paidAmount: number }>;
+    res.json({ account: { ...account, paidAmount: Number(updated.paidAmount) } });
+  } catch (error) { databaseError(res, error, "Could not update cashback payout."); }
+});
 
 function positiveInteger(value: unknown): number | null {
   const number = typeof value === "number" ? value : Number(value);

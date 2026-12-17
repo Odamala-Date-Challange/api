@@ -21,7 +21,7 @@ function issueToken(username: string, admin: boolean) {
   return `${payload}.${sign(payload)}`;
 }
 
-function authenticate(req: Request, res: Response, next: NextFunction) {
+export function authenticateOwner(req: Request, res: Response, next: NextFunction) {
   try {
     const header = req.header("authorization") ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
@@ -85,7 +85,7 @@ router.post("/login", async (req: Request, res: Response) => {
   } catch (error) { databaseError(res, error, "Could not sign in."); }
 });
 
-router.get("/", authenticate, async (_req: Request, res: Response) => {
+router.get("/", authenticateOwner, async (_req: Request, res: Response) => {
   if (!isDatabaseConfigured()) return void res.status(503).json({ error: "DATABASE_URL is not configured on the backend." });
   try {
     await ensurePeopleTables();
@@ -94,7 +94,7 @@ router.get("/", authenticate, async (_req: Request, res: Response) => {
   } catch (error) { databaseError(res, error, "Could not load owner accounts."); }
 });
 
-router.post("/", authenticate, requireAdmin, async (req: Request, res: Response) => {
+router.post("/", authenticateOwner, requireAdmin, async (req: Request, res: Response) => {
   const username = typeof req.body?.username === "string" ? req.body.username.trim().toLowerCase() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   if (!/^[a-z0-9][a-z0-9._-]{2,39}$/.test(username)) return void res.status(400).json({ error: "Username must be 3–40 characters and use letters, numbers, dots, underscores, or hyphens." });
@@ -107,7 +107,7 @@ router.post("/", authenticate, requireAdmin, async (req: Request, res: Response)
   } catch (error) { databaseError(res, error, "Could not create the owner account."); }
 });
 
-router.delete("/:id", authenticate, requireAdmin, async (req: Request, res: Response) => {
+router.delete("/:id", authenticateOwner, requireAdmin, async (req: Request, res: Response) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1) return void res.status(400).json({ error: "A valid owner id is required." });
   if (!isDatabaseConfigured()) return void res.status(503).json({ error: "DATABASE_URL is not configured on the backend." });

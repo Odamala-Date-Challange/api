@@ -113,9 +113,15 @@ export async function ensureBookingsTable() {
   `;
 }
 
-export async function ensurePeopleTables() {
-  const sql = getSql();
-  await sql`
+let peopleTablesPromise: Promise<void> | undefined;
+
+export function ensurePeopleTables(): Promise<void> {
+  // Several frontend views can request students at once. Share the initial
+  // DDL so concurrent CREATE TABLE IF NOT EXISTS calls do not race in Postgres.
+  if (!peopleTablesPromise) {
+    peopleTablesPromise = (async () => {
+      const sql = getSql();
+      await sql`
     CREATE TABLE IF NOT EXISTS challenge_students (
       id SERIAL PRIMARY KEY,
       admission_no TEXT NOT NULL UNIQUE,
@@ -125,23 +131,37 @@ export async function ensurePeopleTables() {
       roles JSONB NOT NULL DEFAULT '[]'::jsonb,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
-  `;
-  await sql`
+      `;
+      await sql`
     CREATE TABLE IF NOT EXISTS challenge_types (
       id SERIAL PRIMARY KEY,
       name TEXT NOT NULL UNIQUE,
       serial_code TEXT NOT NULL UNIQUE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
-  `;
-  await sql`
+      `;
+      await sql`
     CREATE TABLE IF NOT EXISTS challenge_owners (
       id SERIAL PRIMARY KEY,
       username TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
-  `;
+      `;
+      await sql`
+    CREATE TABLE IF NOT EXISTS challenge_cashback_payouts (
+      student_id INTEGER PRIMARY KEY REFERENCES challenge_students(id) ON DELETE CASCADE,
+      paid_amount NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+      `;
+    })().catch((error) => {
+      // A transient database failure should be retried on the next request.
+      peopleTablesPromise = undefined;
+      throw error;
+    });
+  }
+  return peopleTablesPromise;
 }
 
 export async function ensureWhatsappTables() {

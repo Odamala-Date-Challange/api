@@ -8,7 +8,15 @@ function fail(res: Response, error: unknown, fallback: string) {
     ? String((error as { code: unknown }).code)
     : "";
   if (code === "23505") {
-    res.status(409).json({ error: "A student admission number or challenge type/code already exists." });
+    const constraint = error && typeof error === "object" && "constraint" in error
+      ? String((error as { constraint: unknown }).constraint)
+      : "";
+    const message = constraint.includes("challenge_students")
+      ? "That admission number is already registered. Check the number or sign in with your existing account."
+      : constraint.includes("challenge_types")
+        ? "That challenge type name or serial code already exists."
+        : "This record conflicts with an existing entry. Check for a duplicate and try again.";
+    res.status(409).json({ error: message });
     return;
   }
   res.status(500).json({ error: error instanceof Error ? error.message : fallback });
