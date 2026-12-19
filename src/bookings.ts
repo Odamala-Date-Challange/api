@@ -13,8 +13,7 @@ async function cashbackSummary(studentId?: number): Promise<CashbackSummary[]> {
   if (studentId) {
     return await sql`
       SELECT s.id AS "studentId",
-        COALESCE(SUM(1 + CASE WHEN b.payment_status = 'paid' THEN 4 WHEN b.payment_status = 'partially_paid' THEN 3 ELSE 0 END
-          + CASE WHEN b.delivery_status = 'delivered' THEN 5 ELSE 0 END) FILTER (WHERE t.id IS NOT NULL), 0)::int AS "earnedAmount",
+        COALESCE(SUM(10) FILTER (WHERE t.id IS NOT NULL AND b.cashback_claimed = TRUE), 0)::int AS "earnedAmount",
         COALESCE(p.paid_amount, 0)::float8 AS "paidAmount"
       FROM challenge_students s
       LEFT JOIN challenge_bookings b ON b.student_id = s.id
@@ -26,8 +25,7 @@ async function cashbackSummary(studentId?: number): Promise<CashbackSummary[]> {
   }
   return await sql`
     SELECT s.id AS "studentId",
-      COALESCE(SUM(1 + CASE WHEN b.payment_status = 'paid' THEN 4 WHEN b.payment_status = 'partially_paid' THEN 3 ELSE 0 END
-        + CASE WHEN b.delivery_status = 'delivered' THEN 5 ELSE 0 END) FILTER (WHERE t.id IS NOT NULL), 0)::int AS "earnedAmount",
+      COALESCE(SUM(10) FILTER (WHERE t.id IS NOT NULL AND b.cashback_claimed = TRUE), 0)::int AS "earnedAmount",
       COALESCE(p.paid_amount, 0)::float8 AS "paidAmount"
     FROM challenge_students s
     LEFT JOIN challenge_bookings b ON b.student_id = s.id
@@ -107,6 +105,7 @@ function toBooking(row: BookingRow) {
     paymentAmount: row.payment_amount === null ? undefined : Number(row.payment_amount),
     paymentStatus: row.payment_status ?? undefined,
     deliveryStatus: row.delivery_status,
+    cashbackClaimed: Boolean(row.cashback_claimed),
     createdAt: row.created_at,
   };
 }
@@ -203,7 +202,7 @@ router.get("/", async (req: Request, res: Response) => {
     const rows = await sql`
       SELECT id, student_id, challenge_type_id, pack_count, name, house_name, address, mahall,
         phone_no, whatsapp_no, payment_amount::float8 AS payment_amount,
-        payment_status, delivery_status, created_at::text AS created_at
+        payment_status, delivery_status, cashback_claimed, created_at::text AS created_at
       FROM challenge_bookings
       WHERE student_id = ${studentId}
       ORDER BY created_at DESC, id DESC
@@ -257,7 +256,7 @@ router.post("/", async (req: Request, res: Response) => {
       )
       RETURNING id, student_id, challenge_type_id, pack_count, name, house_name, address, mahall,
         phone_no, whatsapp_no, payment_amount::float8 AS payment_amount,
-        payment_status, delivery_status, created_at::text AS created_at
+        payment_status, delivery_status, cashback_claimed, created_at::text AS created_at
     ` as BookingRow[];
     const targetWhatsapp = value.whatsappNo || value.phoneNo;
     if (targetWhatsapp) {
@@ -341,7 +340,7 @@ router.put("/:id", async (req: Request, res: Response) => {
       WHERE id = ${id} AND student_id = ${value.studentId}
       RETURNING id, student_id, challenge_type_id, pack_count, name, house_name, address, mahall,
         phone_no, whatsapp_no, payment_amount::float8 AS payment_amount,
-        payment_status, delivery_status, created_at::text AS created_at
+        payment_status, delivery_status, cashback_claimed, created_at::text AS created_at
     ` as BookingRow[];
     if (!row) {
       res.status(404).json({ error: "Booking not found." });
@@ -364,6 +363,61 @@ router.put("/:id", async (req: Request, res: Response) => {
     res.json({ booking: toBooking(row) });
   } catch (error) {
     databaseError(res, error, "Failed to update booking.");
+  }
+});
+
+router.post("/:id/claim-cashback", async (req: Request, res: Response) => {
+  const id = positiveInteger(req.params.id);
+  const studentId = positiveInteger(req.body?.studentId);
+  if (!id || !studentId) {
+    res.status(400).json({ error: "Valid booking id and student id are required." });
+    return;
+  }
+  if (!isDatabaseConfigured()) {
+    res.status(503).json({ error: "DATABASE_URL is not configured on the backend." });
+    return;
+  }
+  try {
+    await ensureBookingsTable();
+    await ensurePeopleTables();
+    const sql = getSql();
+    const [existing] = await sql`
+      SELECT b.id, b.student_id, b.payment_status, b.delivery_status, b.cashback_claimed, t.name AS type_name
+      FROM challenge_bookings b
+      LEFT JOIN challenge_types t ON t.id = b.challenge_type_id
+      WHERE b.id = ${id} AND b.student_id = ${studentId}
+    ` as Array<{
+      id: number;
+      student_id: number;
+      payment_status: string | null;
+      delivery_status: string;
+      cashback_claimed: boolean;
+      type_name: string | null;
+    }>;
+    if (!existing) {
+      res.status(404).json({ error: "Booking not found." });
+      return;
+    }
+    if (!existing.type_name?.trim().toLowerCase().startsWith("mahall")) {
+      res.status(400).json({ error: "Cashback is only available for Mahall bookings." });
+      return;
+    }
+    if (existing.payment_status !== "paid" || existing.delivery_status !== "delivered") {
+      res.status(400).json({ error: "Complete full payment and delivery (10/10rs) before claiming." });
+      return;
+    }
+    const [row] = await sql`
+      UPDATE challenge_bookings
+      SET cashback_claimed = TRUE
+      WHERE id = ${id} AND student_id = ${studentId}
+      RETURNING id, student_id, challenge_type_id, pack_count, name, house_name, address, mahall,
+        phone_no, whatsapp_no, payment_amount::float8 AS payment_amount,
+        payment_status, delivery_status, cashback_claimed, created_at::text AS created_at
+    ` as BookingRow[];
+    const [account] = await cashbackSummary(studentId);
+    res.json({ booking: toBooking(row), account });
+  } catch (error) {
+    databaseError(res, error, "Failed to claim cashback.");
   }
 });
 

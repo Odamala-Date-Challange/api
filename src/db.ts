@@ -22,6 +22,7 @@ export interface BookingRow {
   payment_amount: number | null;
   payment_status: "paid" | "partially_paid" | "pay_later" | null;
   delivery_status: "pending" | "delivered";
+  cashback_claimed: boolean;
   created_at: string;
 }
 
@@ -101,11 +102,13 @@ export async function ensureBookingsTable() {
       payment_amount NUMERIC(12, 2),
       payment_status TEXT CHECK (payment_status IN ('paid', 'partially_paid', 'pay_later')),
       delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_status IN ('pending', 'delivered')),
+      cashback_claimed BOOLEAN NOT NULL DEFAULT FALSE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `;
   await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS house_name TEXT NOT NULL DEFAULT ''`;
   await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS mahall TEXT NOT NULL DEFAULT ''`;
+  await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS cashback_claimed BOOLEAN NOT NULL DEFAULT FALSE`;
   await sql`
     CREATE UNIQUE INDEX IF NOT EXISTS challenge_bookings_phone_normalized_key
     ON challenge_bookings (phone_normalized)
