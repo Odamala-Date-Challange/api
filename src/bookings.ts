@@ -254,11 +254,15 @@ router.post("/", async (req: Request, res: Response) => {
       // Keep the request alive until WhatsApp has had a chance to send. A
       // fire-and-forget task can be stopped as soon as a serverless response
       // is returned (for example, on Vercel).
-      await sendSavedWhatsappTemplate(targetWhatsapp).catch((err) => {
+      const bookingSent = await sendSavedWhatsappTemplate(targetWhatsapp).catch((err) => {
         console.warn("Could not send WhatsApp booking confirmation:", err);
+        return false;
       });
+      if (bookingSent) {
+        await sql`UPDATE challenge_bookings SET wa_booking_sent = TRUE WHERE id = ${row.id}`;
+      }
       if (value.paymentStatus === "paid") {
-        await sendSavedWhatsappTemplate(targetWhatsapp, "payment_receipt", {
+        const receiptSent = await sendSavedWhatsappTemplate(targetWhatsapp, "payment_receipt", {
           name: row.name,
           houseName: row.house_name,
           address: row.address,
@@ -266,7 +270,11 @@ router.post("/", async (req: Request, res: Response) => {
           orderCount: Number(row.pack_count),
         }).catch((err) => {
           console.warn("Could not send WhatsApp payment receipt:", err);
+          return false;
         });
+        if (receiptSent) {
+          await sql`UPDATE challenge_bookings SET wa_receipt_sent = TRUE WHERE id = ${row.id}`;
+        }
       }
     }
     res.status(201).json({ booking: toBooking(row) });
@@ -331,7 +339,7 @@ router.put("/:id", async (req: Request, res: Response) => {
     if (value.paymentStatus === "paid" && existingBooking.payment_status !== "paid") {
       const targetWhatsapp = value.whatsappNo || value.phoneNo;
       if (targetWhatsapp) {
-        await sendSavedWhatsappTemplate(targetWhatsapp, "payment_receipt", {
+        const receiptSent = await sendSavedWhatsappTemplate(targetWhatsapp, "payment_receipt", {
           name: row.name,
           houseName: row.house_name,
           address: row.address,
@@ -339,7 +347,11 @@ router.put("/:id", async (req: Request, res: Response) => {
           orderCount: Number(row.pack_count),
         }).catch((err) => {
           console.warn("Could not send WhatsApp payment receipt:", err);
+          return false;
         });
+        if (receiptSent) {
+          await sql`UPDATE challenge_bookings SET wa_receipt_sent = TRUE WHERE id = ${row.id}`;
+        }
       }
     }
     res.json({ booking: toBooking(row) });

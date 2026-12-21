@@ -17,7 +17,7 @@ import makeWASocket, {
   type WASocket,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
-import { ensureWhatsappTables, getSql, isDatabaseConfigured } from "./db.js";
+import { ensureBookingsTable, ensureWhatsappTables, getSql, isDatabaseConfigured } from "./db.js";
 
 const TMP_AUTH_DIR = path.join(os.tmpdir(), "challange-whatsapp-auth");
 const logger = pino({ level: "silent" });
@@ -252,10 +252,13 @@ async function startWhatsappSocket() {
     const { state: authState, saveCreds } = await usePostgresAuthState();
     let version: [number, number, number] | undefined;
     try {
-      const latest = await fetchLatestBaileysVersion();
+      const latest = await Promise.race([
+        fetchLatestBaileysVersion(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("version timeout")), 2500)),
+      ]);
       version = latest.version;
     } catch {
-      // Fall back to Baileys bundled version if version lookup fails.
+      // Fall back to Baileys bundled version if version lookup is slow or fails.
     }
 
     const currentSock = makeWASocket({
@@ -270,8 +273,9 @@ async function startWhatsappSocket() {
 
     sock = currentSock;
 
+    let pendingCredsSave: Promise<void> = Promise.resolve();
     currentSock.ev.on("creds.update", () => {
-      void saveCreds();
+      pendingCredsSave = pendingCredsSave.then(() => saveCreds()).catch(() => {});
     });
 
     currentSock.ev.on("connection.update", async (update) => {
@@ -287,6 +291,7 @@ async function startWhatsappSocket() {
       }
 
       if (connection === "open") {
+        await pendingCredsSave;
         state.status = "connected";
         state.qr = null;
         state.connectedAt = state.connectedAt ?? new Date().toISOString();
@@ -433,10 +438,10 @@ export async function sendSavedWhatsappTemplate(
   rawPhone: string,
   event: WhatsappTemplateEvent = "booking",
   values: WhatsappTemplateValues = {},
-): Promise<void> {
-  if (!(await ensureConnectedForSend())) return;
+): Promise<boolean> {
+  if (!(await ensureConnectedForSend())) return false;
   const jid = toWhatsappJid(rawPhone);
-  if (!jid || !isDatabaseConfigured()) return;
+  if (!jid || !isDatabaseConfigured()) return false;
 
   await ensureWhatsappTables();
   const sql = getSql();
@@ -460,8 +465,8 @@ export async function sendSavedWhatsappTemplate(
 
   const imageUrl = (matchedPack ? matchedPack.imageUrl : row?.image_url?.trim()) ?? "";
   const message = (matchedPack ? matchedPack.message : row?.message?.trim()) ?? "";
-  if (!imageUrl && !message) return;
-  if (imageUrl && !isValidHttpUrl(imageUrl)) return;
+  if (!imageUrl && !message) return false;
+  if (imageUrl && !isValidHttpUrl(imageUrl)) return false;
 
   const replacements: Record<string, string> = {
     name: values.name ?? "",
@@ -472,6 +477,7 @@ export async function sendSavedWhatsappTemplate(
   };
   const personalizedMessage = message.replace(/\{(name|houseName|address|location|orderCount)\}/g, (_token, key: string) => replacements[key] ?? "");
   await sendMediaOrText(jid, imageUrl, personalizedMessage);
+  return true;
 }
 
 function isWhatsappTemplateEvent(value: string): value is WhatsappTemplateEvent {
@@ -497,7 +503,7 @@ router.get("/status", async (_req: Request, res: Response) => {
         push_name: string | null;
         last_error: string | null;
       }>;
-      if (row) {
+      if (row && row.status === "connected") {
         res.json({
           status: row.status,
           qr: row.qr,
@@ -525,10 +531,13 @@ router.post("/connect", async (req: Request, res: Response) => {
     }
 
     if (state.status !== "connected") {
+      if (state.status === "connecting" && !sock) {
+        state.status = "disconnected";
+      }
       await startWhatsappSocket();
       await waitForCondition(
         () => Boolean(state.qr) || state.status === "connected" || Boolean(state.lastError),
-        8000,
+        12000,
       );
     }
     res.json({ ...state });
@@ -812,6 +821,145 @@ router.post("/send", async (req: Request, res: Response) => {
   } catch (error) {
     res.status(500).json({
       error: error instanceof Error ? error.message : "Failed to send WhatsApp message.",
+    });
+  }
+});
+
+interface PendingBookingRow {
+  id: number;
+  name: string;
+  house_name: string;
+  address: string;
+  mahall: string;
+  pack_count: number;
+  phone_no: string | null;
+  whatsapp_no: string | null;
+  payment_status: string | null;
+  wa_booking_sent: boolean;
+  wa_receipt_sent: boolean;
+}
+
+async function listPendingBookings() {
+  await ensureBookingsTable();
+  const sql = getSql();
+  const rows = (await sql`
+    SELECT id, name, house_name, address, mahall, pack_count,
+      phone_no, whatsapp_no, payment_status, wa_booking_sent, wa_receipt_sent
+    FROM challenge_bookings
+    WHERE wa_booking_sent = FALSE
+      OR (payment_status = 'paid' AND wa_receipt_sent = FALSE)
+    ORDER BY id DESC
+  `) as PendingBookingRow[];
+
+  return rows
+    .map((row) => {
+      const targetPhone = (row.whatsapp_no || row.phone_no || "").trim();
+      const jid = toWhatsappJid(targetPhone);
+      if (!jid) return null;
+      const needsBooking = !row.wa_booking_sent;
+      const needsReceipt = row.payment_status === "paid" && !row.wa_receipt_sent;
+      if (!needsBooking && !needsReceipt) return null;
+      return { row, targetPhone, needsBooking, needsReceipt };
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+}
+
+router.get("/pending", async (_req: Request, res: Response) => {
+  if (!isDatabaseConfigured()) {
+    res.status(503).json({ error: "DATABASE_URL is not configured." });
+    return;
+  }
+  try {
+    const pending = await listPendingBookings();
+    let pendingBookingCount = 0;
+    let pendingReceiptCount = 0;
+    const items = pending.map(({ row, targetPhone, needsBooking, needsReceipt }) => {
+      if (needsBooking) pendingBookingCount += 1;
+      if (needsReceipt) pendingReceiptCount += 1;
+      return {
+        bookingId: row.id,
+        name: row.name,
+        phoneNo: targetPhone,
+        packCount: Number(row.pack_count),
+        needsBooking,
+        needsReceipt,
+      };
+    });
+    res.json({
+      pendingBookingCount,
+      pendingReceiptCount,
+      totalPending: pendingBookingCount + pendingReceiptCount,
+      items,
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : "Could not scan pending WhatsApp messages.",
+    });
+  }
+});
+
+router.post("/send-pending", async (_req: Request, res: Response) => {
+  if (!isDatabaseConfigured()) {
+    res.status(503).json({ error: "DATABASE_URL is not configured." });
+    return;
+  }
+  try {
+    if (!(await ensureConnectedForSend())) {
+      res.status(400).json({ error: state.lastError || "WhatsApp is not connected. Scan the QR code first." });
+      return;
+    }
+
+    const pending = await listPendingBookings();
+    const sql = getSql();
+    let sentCount = 0;
+    let failedCount = 0;
+
+    for (const { row, targetPhone, needsBooking, needsReceipt } of pending) {
+      const templateValues = {
+        name: row.name,
+        houseName: row.house_name,
+        address: row.address,
+        mahall: row.mahall,
+        orderCount: Number(row.pack_count),
+      };
+
+      if (needsBooking) {
+        try {
+          const ok = await sendSavedWhatsappTemplate(targetPhone, "booking", templateValues);
+          if (ok) {
+            await sql`UPDATE challenge_bookings SET wa_booking_sent = TRUE WHERE id = ${row.id}`;
+            sentCount += 1;
+          } else {
+            failedCount += 1;
+          }
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      if (needsReceipt) {
+        try {
+          const ok = await sendSavedWhatsappTemplate(targetPhone, "payment_receipt", templateValues);
+          if (ok) {
+            await sql`UPDATE challenge_bookings SET wa_receipt_sent = TRUE WHERE id = ${row.id}`;
+            sentCount += 1;
+          } else {
+            failedCount += 1;
+          }
+        } catch {
+          failedCount += 1;
+        }
+      }
+    }
+
+    res.json({
+      totalScanned: pending.length,
+      sentCount,
+      failedCount,
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : "Failed to send pending WhatsApp messages.",
     });
   }
 });
