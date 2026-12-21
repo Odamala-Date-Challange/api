@@ -135,8 +135,8 @@ function readBookingInput(body: unknown, requireDeliveryStatus: boolean) {
     ? null
     : Number(data.paymentAmount);
 
-  if (!studentId || !challengeTypeId || !packCount || packCount > 10) {
-    return { error: "Valid student, challenge type, and pack count (1 to 10) are required." };
+  if (!studentId || !challengeTypeId || !packCount) {
+    return { error: "Valid student, challenge type, and pack count (1 or more) are required." };
   }
   if (name.length > 160 || houseName.length > 200 || address.length > 500 || mahall.length > 200 || phoneNo.length > 40 || whatsappNo.length > 40) {
     return { error: "Booking details exceed the allowed length." };
@@ -234,15 +234,6 @@ router.post("/", async (req: Request, res: Response) => {
       res.status(409).json({ error: "This phone number already has a booking. Each number can be registered only once across all quotas." });
       return;
     }
-    const [quota] = await sql`
-      SELECT COALESCE(SUM(pack_count), 0)::int AS booked
-      FROM challenge_bookings
-      WHERE student_id = ${value.studentId} AND challenge_type_id = ${value.challengeTypeId}
-    ` as [{ booked: number }];
-    if (Number(quota?.booked ?? 0) + value.packCount > 10) {
-      res.status(409).json({ error: "This booking would exceed the 10-pack quota." });
-      return;
-    }
     const [row] = await sql`
       INSERT INTO challenge_bookings (
         student_id, challenge_type_id, pack_count, name, house_name, address, mahall,
@@ -310,15 +301,6 @@ router.put("/:id", async (req: Request, res: Response) => {
     ` as Array<{ id: number }>;
     if (duplicate) {
       res.status(409).json({ error: "This phone number already has a booking. Each number can be registered only once across all quotas." });
-      return;
-    }
-    const [quota] = await sql`
-      SELECT COALESCE(SUM(pack_count), 0)::int AS booked
-      FROM challenge_bookings
-      WHERE student_id = ${value.studentId} AND challenge_type_id = ${value.challengeTypeId} AND id <> ${id}
-    ` as [{ booked: number }];
-    if (Number(quota?.booked ?? 0) + value.packCount > 10) {
-      res.status(409).json({ error: "This booking would exceed the 10-pack quota." });
       return;
     }
     const [existingBooking] = await sql`

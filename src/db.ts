@@ -91,7 +91,7 @@ export async function ensureBookingsTable() {
       id SERIAL PRIMARY KEY,
       student_id INTEGER NOT NULL,
       challenge_type_id INTEGER NOT NULL,
-      pack_count INTEGER NOT NULL CHECK (pack_count BETWEEN 1 AND 10),
+      pack_count INTEGER NOT NULL CHECK (pack_count >= 1),
       name TEXT NOT NULL DEFAULT '',
       house_name TEXT NOT NULL DEFAULT '',
       address TEXT NOT NULL DEFAULT '',
@@ -106,6 +106,7 @@ export async function ensureBookingsTable() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `;
+  await sql`ALTER TABLE challenge_bookings DROP CONSTRAINT IF EXISTS challenge_bookings_pack_count_check`;
   await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS house_name TEXT NOT NULL DEFAULT ''`;
   await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS mahall TEXT NOT NULL DEFAULT ''`;
   await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS cashback_claimed BOOLEAN NOT NULL DEFAULT FALSE`;
