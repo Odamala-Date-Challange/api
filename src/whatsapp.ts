@@ -400,12 +400,33 @@ async function ensureConnectedForSend(forceReconnect = false): Promise<boolean> 
 }
 
 export type WhatsappTemplateEvent = "booking" | "payment_receipt";
+export interface WhatsappPackTemplate {
+  packCount: number;
+  imageUrl: string;
+  message: string;
+}
 export interface WhatsappTemplateValues {
   name?: string;
   houseName?: string;
   address?: string;
   mahall?: string;
   orderCount?: number;
+}
+
+function normalizePackTemplates(raw: unknown): WhatsappPackTemplate[] {
+  if (!Array.isArray(raw)) return [];
+  const items: WhatsappPackTemplate[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const candidate = entry as { packCount?: unknown; imageUrl?: unknown; message?: unknown };
+    const packCount = Number(candidate.packCount);
+    const imageUrl = typeof candidate.imageUrl === "string" ? candidate.imageUrl.trim() : "";
+    const message = typeof candidate.message === "string" ? candidate.message.trim() : "";
+    if (!Number.isInteger(packCount) || packCount < 1) continue;
+    if (!imageUrl && !message) continue;
+    items.push({ packCount, imageUrl, message });
+  }
+  return items;
 }
 
 export async function sendSavedWhatsappTemplate(
@@ -420,20 +441,25 @@ export async function sendSavedWhatsappTemplate(
   await ensureWhatsappTables();
   const sql = getSql();
   let [row] = (await sql`
-    SELECT image_url, message
+    SELECT image_url, message, pack_templates
     FROM whatsapp_event_templates
     WHERE event = ${event}
-  `) as Array<{ image_url: string; message: string }>;
+  `) as Array<{ image_url: string; message: string; pack_templates?: unknown }>;
   // Preserve the existing saved message as the booking confirmation when
   // upgrading a database that has not saved event-specific templates yet.
   if (!row && event === "booking") {
     [row] = (await sql`
       SELECT image_url, message FROM whatsapp_templates WHERE id = 1
-    `) as Array<{ image_url: string; message: string }>;
+    `) as Array<{ image_url: string; message: string; pack_templates?: unknown }>;
   }
 
-  const imageUrl = row?.image_url?.trim() ?? "";
-  const message = row?.message?.trim() ?? "";
+  const packTemplates = normalizePackTemplates(row?.pack_templates);
+  const matchedPack = event === "payment_receipt" && values.orderCount !== undefined
+    ? packTemplates.find((entry) => entry.packCount === values.orderCount)
+    : undefined;
+
+  const imageUrl = (matchedPack ? matchedPack.imageUrl : row?.image_url?.trim()) ?? "";
+  const message = (matchedPack ? matchedPack.message : row?.message?.trim()) ?? "";
   if (!imageUrl && !message) return;
   if (imageUrl && !isValidHttpUrl(imageUrl)) return;
 
@@ -589,18 +615,18 @@ router.get("/templates/:event", async (req: Request, res: Response) => {
     await ensureWhatsappTables();
     const sql = getSql();
     const [row] = (await sql`
-      SELECT image_url, message, updated_at::text AS updated_at
+      SELECT image_url, message, pack_templates, updated_at::text AS updated_at
       FROM whatsapp_event_templates WHERE event = ${event}
-    `) as Array<{ image_url: string; message: string; updated_at: string }>;
+    `) as Array<{ image_url: string; message: string; pack_templates?: unknown; updated_at: string }>;
     if (!row && event === "booking") {
       const [legacy] = (await sql`
         SELECT image_url, message, updated_at::text AS updated_at
         FROM whatsapp_templates WHERE id = 1
       `) as Array<{ image_url: string; message: string; updated_at: string }>;
-      res.json({ template: { imageUrl: legacy?.image_url ?? "", message: legacy?.message ?? "", updatedAt: legacy?.updated_at ?? null } });
+      res.json({ template: { imageUrl: legacy?.image_url ?? "", message: legacy?.message ?? "", packTemplates: [], updatedAt: legacy?.updated_at ?? null } });
       return;
     }
-    res.json({ template: { imageUrl: row?.image_url ?? "", message: row?.message ?? "", updatedAt: row?.updated_at ?? null } });
+    res.json({ template: { imageUrl: row?.image_url ?? "", message: row?.message ?? "", packTemplates: normalizePackTemplates(row?.pack_templates), updatedAt: row?.updated_at ?? null } });
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : "Could not load WhatsApp template." });
   }
@@ -617,15 +643,41 @@ router.put("/templates/:event", async (req: Request, res: Response) => {
     res.status(503).json({ error: "DATABASE_URL is not configured." });
     return;
   }
-  const body = (req.body ?? {}) as { imageUrl?: unknown; message?: unknown };
+  const body = (req.body ?? {}) as { imageUrl?: unknown; message?: unknown; packTemplates?: unknown };
   const imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() : "";
   const message = typeof body.message === "string" ? body.message.trim() : "";
+  const rawPackTemplates = Array.isArray(body.packTemplates) ? body.packTemplates : [];
+  const packTemplates: WhatsappPackTemplate[] = [];
+  for (const entry of rawPackTemplates) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as { packCount?: unknown; imageUrl?: unknown; message?: unknown };
+    const packCount = Number(item.packCount);
+    const entryImageUrl = typeof item.imageUrl === "string" ? item.imageUrl.trim() : "";
+    const entryMessage = typeof item.message === "string" ? item.message.trim() : "";
+    if (!Number.isInteger(packCount) || packCount < 1) {
+      res.status(400).json({ error: "Each pack entry must have a valid pack count (1 or more)." });
+      return;
+    }
+    if (entryImageUrl && !isValidHttpUrl(entryImageUrl)) {
+      res.status(400).json({ error: `Pack ${packCount}: enter a valid http:// or https:// image URL.` });
+      return;
+    }
+    if (!entryImageUrl && !entryMessage) {
+      res.status(400).json({ error: `Pack ${packCount}: enter an image link or a message.` });
+      return;
+    }
+    if (entryImageUrl.length > 1000 || entryMessage.length > 4000) {
+      res.status(400).json({ error: `Pack ${packCount}: image URL or message is too long.` });
+      return;
+    }
+    packTemplates.push({ packCount, imageUrl: entryImageUrl, message: entryMessage });
+  }
   if (imageUrl && !isValidHttpUrl(imageUrl)) {
     res.status(400).json({ error: "Enter a valid http:// or https:// image URL." });
     return;
   }
-  if (!imageUrl && !message) {
-    res.status(400).json({ error: "Enter an image link or a message to save." });
+  if (!imageUrl && !message && packTemplates.length === 0) {
+    res.status(400).json({ error: "Enter an image link, a message, or a pack entry to save." });
     return;
   }
   if (imageUrl.length > 1000 || message.length > 4000) {
@@ -635,14 +687,22 @@ router.put("/templates/:event", async (req: Request, res: Response) => {
   try {
     await ensureWhatsappTables();
     const sql = getSql();
+    const packTemplatesJson = JSON.stringify(packTemplates);
     const [row] = (await sql`
-      INSERT INTO whatsapp_event_templates (event, image_url, message, updated_at)
-      VALUES (${event}, ${imageUrl}, ${message}, NOW())
+      INSERT INTO whatsapp_event_templates (event, image_url, message, pack_templates, updated_at)
+      VALUES (${event}, ${imageUrl}, ${message}, ${packTemplatesJson}::jsonb, NOW())
       ON CONFLICT (event) DO UPDATE SET
-        image_url = EXCLUDED.image_url, message = EXCLUDED.message, updated_at = NOW()
-      RETURNING image_url, message, updated_at::text AS updated_at
-    `) as Array<{ image_url: string; message: string; updated_at: string }>;
-    res.json({ template: { imageUrl: row.image_url, message: row.message, updatedAt: row.updated_at } });
+        image_url = EXCLUDED.image_url, message = EXCLUDED.message, pack_templates = EXCLUDED.pack_templates, updated_at = NOW()
+      RETURNING image_url, message, pack_templates, updated_at::text AS updated_at
+    `) as Array<{ image_url: string; message: string; pack_templates?: unknown; updated_at: string }>;
+    res.json({
+      template: {
+        imageUrl: row.image_url,
+        message: row.message,
+        packTemplates: normalizePackTemplates(row.pack_templates),
+        updatedAt: row.updated_at,
+      },
+    });
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : "Could not save WhatsApp template." });
   }

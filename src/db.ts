@@ -183,8 +183,13 @@ export async function ensureWhatsappTables() {
       event TEXT PRIMARY KEY CHECK (event IN ('booking', 'payment_receipt')),
       image_url TEXT NOT NULL DEFAULT '',
       message TEXT NOT NULL DEFAULT '',
+      pack_templates JSONB NOT NULL DEFAULT '[]'::jsonb,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
+  `;
+  await sql`
+    ALTER TABLE whatsapp_event_templates
+    ADD COLUMN IF NOT EXISTS pack_templates JSONB NOT NULL DEFAULT '[]'::jsonb
   `;
   await sql`
     CREATE TABLE IF NOT EXISTS whatsapp_auth (
