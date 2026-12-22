@@ -549,6 +549,47 @@ router.post("/connect", async (req: Request, res: Response) => {
   }
 });
 
+router.post("/pair-code", async (req: Request, res: Response) => {
+  const rawPhone = typeof (req.body as { phoneNumber?: unknown } | undefined)?.phoneNumber === "string"
+    ? (req.body as { phoneNumber: string }).phoneNumber
+    : "";
+  const digitsOnly = rawPhone.replace(/\D/g, "");
+  const normalizedPhone = digitsOnly.length === 10 ? `91${digitsOnly}` : digitsOnly;
+  if (normalizedPhone.length < 10 || normalizedPhone.length > 15) {
+    res.status(400).json({ error: "Enter a valid WhatsApp number with country code (e.g. 919876543210)." });
+    return;
+  }
+
+  try {
+    if (state.status === "connected") {
+      res.json({ pairingCode: null, ...state });
+      return;
+    }
+
+    teardownSocket();
+    await clearAuthStorage();
+    state.qr = null;
+    await startWhatsappSocket();
+    await waitForCondition(
+      () => Boolean(state.qr) || state.status === "connected" || Boolean(state.lastError),
+      12000,
+    );
+
+    if (!sock || sock.authState?.creds?.registered) {
+      res.json({ pairingCode: null, ...state });
+      return;
+    }
+
+    const code = await sock.requestPairingCode(normalizedPhone);
+    const formattedCode = code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code;
+    res.json({ pairingCode: formattedCode, ...state });
+  } catch (error) {
+    state.lastError = error instanceof Error ? error.message : "Could not generate pairing code.";
+    await persistSessionState();
+    res.status(500).json({ error: state.lastError, ...state });
+  }
+});
+
 router.post("/stop", async (_req: Request, res: Response) => {
   explicitlyStopped = true;
   clearReconnectTimer();

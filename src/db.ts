@@ -84,9 +84,13 @@ export async function ensureGreetingsTable() {
   }
 }
 
-export async function ensureBookingsTable() {
-  const sql = getSql();
-  await sql`
+let bookingsTablePromise: Promise<void> | undefined;
+
+export function ensureBookingsTable(): Promise<void> {
+  if (!bookingsTablePromise) {
+    bookingsTablePromise = (async () => {
+      const sql = getSql();
+      await sql`
     CREATE TABLE IF NOT EXISTS challenge_bookings (
       id SERIAL PRIMARY KEY,
       student_id INTEGER NOT NULL,
@@ -108,17 +112,23 @@ export async function ensureBookingsTable() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `;
-  await sql`ALTER TABLE challenge_bookings DROP CONSTRAINT IF EXISTS challenge_bookings_pack_count_check`;
-  await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS house_name TEXT NOT NULL DEFAULT ''`;
-  await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS mahall TEXT NOT NULL DEFAULT ''`;
-  await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS cashback_claimed BOOLEAN NOT NULL DEFAULT FALSE`;
-  await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS wa_booking_sent BOOLEAN NOT NULL DEFAULT FALSE`;
-  await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS wa_receipt_sent BOOLEAN NOT NULL DEFAULT FALSE`;
-  await sql`
+      await sql`ALTER TABLE challenge_bookings DROP CONSTRAINT IF EXISTS challenge_bookings_pack_count_check`;
+      await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS house_name TEXT NOT NULL DEFAULT ''`;
+      await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS mahall TEXT NOT NULL DEFAULT ''`;
+      await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS cashback_claimed BOOLEAN NOT NULL DEFAULT FALSE`;
+      await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS wa_booking_sent BOOLEAN NOT NULL DEFAULT FALSE`;
+      await sql`ALTER TABLE challenge_bookings ADD COLUMN IF NOT EXISTS wa_receipt_sent BOOLEAN NOT NULL DEFAULT FALSE`;
+      await sql`
     CREATE UNIQUE INDEX IF NOT EXISTS challenge_bookings_phone_normalized_key
     ON challenge_bookings (phone_normalized)
     WHERE phone_normalized IS NOT NULL AND phone_normalized <> ''
   `;
+    })().catch((error) => {
+      bookingsTablePromise = undefined;
+      throw error;
+    });
+  }
+  return bookingsTablePromise;
 }
 
 let peopleTablesPromise: Promise<void> | undefined;
@@ -172,9 +182,13 @@ export function ensurePeopleTables(): Promise<void> {
   return peopleTablesPromise;
 }
 
-export async function ensureWhatsappTables() {
-  const sql = getSql();
-  await sql`
+let whatsappTablesPromise: Promise<void> | undefined;
+
+export function ensureWhatsappTables(): Promise<void> {
+  if (!whatsappTablesPromise) {
+    whatsappTablesPromise = (async () => {
+      const sql = getSql();
+      await sql`
     CREATE TABLE IF NOT EXISTS whatsapp_templates (
       id INTEGER PRIMARY KEY DEFAULT 1,
       image_url TEXT NOT NULL DEFAULT '',
@@ -182,7 +196,7 @@ export async function ensureWhatsappTables() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `;
-  await sql`
+      await sql`
     CREATE TABLE IF NOT EXISTS whatsapp_event_templates (
       event TEXT PRIMARY KEY CHECK (event IN ('booking', 'payment_receipt')),
       image_url TEXT NOT NULL DEFAULT '',
@@ -191,17 +205,17 @@ export async function ensureWhatsappTables() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `;
-  await sql`
+      await sql`
     ALTER TABLE whatsapp_event_templates
     ADD COLUMN IF NOT EXISTS pack_templates JSONB NOT NULL DEFAULT '[]'::jsonb
   `;
-  await sql`
+      await sql`
     CREATE TABLE IF NOT EXISTS whatsapp_auth (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     )
   `;
-  await sql`
+      await sql`
     CREATE TABLE IF NOT EXISTS whatsapp_session (
       id INTEGER PRIMARY KEY DEFAULT 1,
       status TEXT NOT NULL DEFAULT 'disconnected',
@@ -213,4 +227,10 @@ export async function ensureWhatsappTables() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `;
+    })().catch((error) => {
+      whatsappTablesPromise = undefined;
+      throw error;
+    });
+  }
+  return whatsappTablesPromise;
 }
