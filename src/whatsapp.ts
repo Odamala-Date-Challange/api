@@ -94,6 +94,7 @@ function extractPhoneNumber(jid: string | undefined): string | null {
 async function persistSessionState() {
   notifyStatusWaiters();
   if (!isDatabaseConfigured()) return;
+  if (state.status === "connecting") return;
   try {
     await ensureWhatsappTables();
     const sql = getSql();
@@ -159,16 +160,21 @@ async function usePostgresAuthState(): Promise<{
 
   await ensureWhatsappTables();
   const sql = getSql();
+  const memoryCache = new Map<string, unknown>();
 
-  const readData = async (key: string): Promise<unknown> => {
-    const [row] = (await sql`
-      SELECT value FROM whatsapp_auth WHERE key = ${key}
-    `) as Array<{ value: string }>;
-    if (!row?.value) return null;
-    return JSON.parse(row.value, BufferJSON.reviver);
-  };
+  const rows = (await sql`
+    SELECT key, value FROM whatsapp_auth
+  `) as Array<{ key: string; value: string }>;
+  for (const row of rows) {
+    try {
+      memoryCache.set(row.key, JSON.parse(row.value, BufferJSON.reviver));
+    } catch {
+      // Skip malformed cached entry.
+    }
+  }
 
   const writeData = async (key: string, data: unknown): Promise<void> => {
+    memoryCache.set(key, data);
     const serialized = JSON.stringify(data, BufferJSON.replacer);
     await sql`
       INSERT INTO whatsapp_auth (key, value)
@@ -178,10 +184,12 @@ async function usePostgresAuthState(): Promise<{
   };
 
   const removeData = async (key: string): Promise<void> => {
+    memoryCache.delete(key);
     await sql`DELETE FROM whatsapp_auth WHERE key = ${key}`;
   };
 
-  const creds = ((await readData("creds")) as AuthenticationCreds | null) ?? initAuthCreds();
+  const creds = (memoryCache.get("creds") as AuthenticationCreds | undefined) ?? initAuthCreds();
+  memoryCache.set("creds", creds);
 
   return {
     state: {
@@ -189,19 +197,17 @@ async function usePostgresAuthState(): Promise<{
       keys: {
         get: async <T extends keyof SignalDataTypeMap>(type: T, ids: string[]) => {
           const data: { [id: string]: SignalDataTypeMap[T] } = {};
-          await Promise.all(
-            ids.map(async (id) => {
-              let value = await readData(`${type}-${id}`);
-              if (type === "app-state-sync-key" && value) {
-                value = proto.Message.AppStateSyncKeyData.fromObject(
-                  value as Record<string, unknown>,
-                );
-              }
-              if (value !== null && value !== undefined) {
-                data[id] = value as SignalDataTypeMap[T];
-              }
-            }),
-          );
+          for (const id of ids) {
+            let value = memoryCache.get(`${type}-${id}`);
+            if (type === "app-state-sync-key" && value) {
+              value = proto.Message.AppStateSyncKeyData.fromObject(
+                value as Record<string, unknown>,
+              );
+            }
+            if (value !== null && value !== undefined) {
+              data[id] = value as SignalDataTypeMap[T];
+            }
+          }
           return data;
         },
         set: async (data) => {
@@ -212,10 +218,16 @@ async function usePostgresAuthState(): Promise<{
             for (const id of Object.keys(categoryData)) {
               const value = categoryData[id];
               const key = `${category}-${id}`;
-              tasks.push(value ? writeData(key, value) : removeData(key));
+              if (value) {
+                memoryCache.set(key, value);
+                tasks.push(writeData(key, value).catch(() => {}));
+              } else {
+                memoryCache.delete(key);
+                tasks.push(removeData(key).catch(() => {}));
+              }
             }
           }
-          await Promise.all(tasks);
+          void Promise.all(tasks);
         },
       },
     },
@@ -307,6 +319,16 @@ async function startWhatsappSocket() {
           lastDisconnect?.error as { output?: { statusCode?: number } } | undefined
         )?.output?.statusCode;
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const isReplaced = statusCode === DisconnectReason.connectionReplaced;
+
+        if (isReplaced) {
+          sock = null;
+          state.status = "disconnected";
+          state.qr = null;
+          state.lastError = "WhatsApp is connected on another server/window. Close duplicate backend instances and click Refresh QR.";
+          await persistSessionState();
+          return;
+        }
 
         if (explicitlyStopped || isLoggedOut) {
           sock = null;
@@ -371,20 +393,32 @@ function isValidHttpUrl(value: string): boolean {
   }
 }
 
+const imageBufferCache = new Map<string, { buffer: Buffer; mimetype: string; fetchedAt: number }>();
+
+async function fetchImageCached(imageUrl: string): Promise<{ buffer: Buffer; mimetype: string }> {
+  const cached = imageBufferCache.get(imageUrl);
+  if (cached && Date.now() - cached.fetchedAt < 5 * 60 * 1000) {
+    return { buffer: cached.buffer, mimetype: cached.mimetype };
+  }
+  const imgResponse = await fetch(imageUrl);
+  if (!imgResponse.ok) {
+    throw new Error(`Could not fetch image (${imgResponse.status}) from ${imageUrl}`);
+  }
+  const mimetype = imgResponse.headers.get("content-type")?.split(";")[0]?.trim() || "image/jpeg";
+  const buffer = Buffer.from(await imgResponse.arrayBuffer());
+  imageBufferCache.set(imageUrl, { buffer, mimetype, fetchedAt: Date.now() });
+  return { buffer, mimetype };
+}
+
 async function sendMediaOrText(jid: string, imageUrl: string, message: string) {
   if (!sock || state.status !== "connected") {
     throw new Error("WhatsApp is not connected.");
   }
   if (imageUrl) {
-    const imgResponse = await fetch(imageUrl);
-    if (!imgResponse.ok) {
-      throw new Error(`Could not fetch image (${imgResponse.status}) from ${imageUrl}`);
-    }
-    const contentType = imgResponse.headers.get("content-type")?.split(";")[0]?.trim() || "image/jpeg";
-    const imageBuffer = Buffer.from(await imgResponse.arrayBuffer());
+    const { buffer, mimetype } = await fetchImageCached(imageUrl);
     await sock.sendMessage(jid, {
-      image: imageBuffer,
-      mimetype: contentType,
+      image: buffer,
+      mimetype,
       caption: message,
     });
   } else {
@@ -905,6 +939,8 @@ async function listPendingBookings() {
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 }
 
+let sendingPendingRunning = false;
+
 router.get("/pending", async (_req: Request, res: Response) => {
   if (!isDatabaseConfigured()) {
     res.status(503).json({ error: "DATABASE_URL is not configured." });
@@ -930,6 +966,7 @@ router.get("/pending", async (_req: Request, res: Response) => {
       pendingBookingCount,
       pendingReceiptCount,
       totalPending: pendingBookingCount + pendingReceiptCount,
+      sendingPending: sendingPendingRunning,
       items,
     });
   } catch (error) {
@@ -951,52 +988,61 @@ router.post("/send-pending", async (_req: Request, res: Response) => {
     }
 
     const pending = await listPendingBookings();
-    const sql = getSql();
-    let sentCount = 0;
-    let failedCount = 0;
-
-    for (const { row, targetPhone, needsBooking, needsReceipt } of pending) {
-      const templateValues = {
-        name: row.name,
-        houseName: row.house_name,
-        address: row.address,
-        mahall: row.mahall,
-        orderCount: Number(row.pack_count),
-      };
-
-      if (needsBooking) {
+    if (!sendingPendingRunning && pending.length > 0) {
+      sendingPendingRunning = true;
+      void (async () => {
+        const sql = getSql();
         try {
-          const ok = await sendSavedWhatsappTemplate(targetPhone, "booking", templateValues);
-          if (ok) {
-            await sql`UPDATE challenge_bookings SET wa_booking_sent = TRUE WHERE id = ${row.id}`;
-            sentCount += 1;
-          } else {
-            failedCount += 1;
-          }
-        } catch {
-          failedCount += 1;
-        }
-      }
+          for (const { row, targetPhone, needsBooking, needsReceipt } of pending) {
+            if (!sock || state.status !== "connected") {
+              await waitForCondition(
+                () => state.status === "connected" || state.status === "disconnected",
+                12000,
+              );
+              if (!sock || state.status !== "connected") break;
+            }
+            const templateValues = {
+              name: row.name,
+              houseName: row.house_name,
+              address: row.address,
+              mahall: row.mahall,
+              orderCount: Number(row.pack_count),
+            };
 
-      if (needsReceipt) {
-        try {
-          const ok = await sendSavedWhatsappTemplate(targetPhone, "payment_receipt", templateValues);
-          if (ok) {
-            await sql`UPDATE challenge_bookings SET wa_receipt_sent = TRUE WHERE id = ${row.id}`;
-            sentCount += 1;
-          } else {
-            failedCount += 1;
+            if (needsBooking) {
+              try {
+                const ok = await sendSavedWhatsappTemplate(targetPhone, "booking", templateValues);
+                if (ok) {
+                  await sql`UPDATE challenge_bookings SET wa_booking_sent = TRUE WHERE id = ${row.id}`;
+                }
+              } catch {
+                // Keep unsent so it can be retried.
+              }
+              await new Promise((resolve) => setTimeout(resolve, 350));
+            }
+
+            if (needsReceipt) {
+              try {
+                const ok = await sendSavedWhatsappTemplate(targetPhone, "payment_receipt", templateValues);
+                if (ok) {
+                  await sql`UPDATE challenge_bookings SET wa_receipt_sent = TRUE WHERE id = ${row.id}`;
+                }
+              } catch {
+                // Keep unsent so it can be retried.
+              }
+              await new Promise((resolve) => setTimeout(resolve, 350));
+            }
           }
-        } catch {
-          failedCount += 1;
+        } finally {
+          sendingPendingRunning = false;
         }
-      }
+      })();
     }
 
     res.json({
+      started: true,
       totalScanned: pending.length,
-      sentCount,
-      failedCount,
+      sendingPending: sendingPendingRunning,
     });
   } catch (error) {
     res.status(500).json({
